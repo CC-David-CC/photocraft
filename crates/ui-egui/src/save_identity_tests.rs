@@ -220,8 +220,9 @@ fn account_operation_uses_the_native_layer_identity_and_protects_active_edits() 
     let document = live.doc.id;
     let layer = live.active_layer.unwrap();
     let state = editor.execute_account_operation(document, None, "document.inspect", json!({})).unwrap();
-    assert!(state["layers"].as_array().unwrap().iter().any(|entry| entry["id"] == layer.0.to_string()));
-    let rename = json!({"layerId":layer.0.to_string(),"name":" Approved rename "});
+    let layer_id = layer.0.to_string();
+    assert!(state["layers"].as_array().unwrap().iter().any(|entry| entry["id"].as_str() == Some(layer_id.as_str())));
+    let rename = json!({"layerId":layer_id,"name":" Approved rename "});
     assert!(editor.execute_account_operation(document, Some("Pictures/Other.pcraft"), "layer.rename", rename.clone()).is_err());
     assert!(editor.execute_account_operation(document, None, "layer.delete", rename.clone()).is_err());
     editor.execute_account_operation(document, None, "layer.rename", rename.clone()).unwrap();
