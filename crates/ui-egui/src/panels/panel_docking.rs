@@ -302,7 +302,9 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, panels_hidden: bo
                 app.ui.compact_panels_open = !app.ui.compact_panels_open;
             }
             for (label, command) in [(tl!("Fit"), "view.fitOnScreen"), (tl!("Zoom out"), "view.zoomOut"), (tl!("Zoom in"), "view.zoomIn")] {
-                if ui.button(label).clicked() && let Err(error) = crate::menus::invoke(app, &ctx, command, json!({})) {
+                if ui.button(label).clicked()
+                    && let Err(error) = crate::menus::invoke(app, &ctx, command, json!({}))
+                {
                     app.ui.status = error;
                     app.ui.status_error = true;
                 }
