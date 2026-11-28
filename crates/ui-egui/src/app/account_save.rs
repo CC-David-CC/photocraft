@@ -190,9 +190,7 @@ impl PhotocraftApp {
     }
 
     pub fn account_project_state(&self) -> Option<AccountProjectState> {
-        if self.services.account_save.is_none() {
-            return None;
-        }
+        self.services.account_save.as_ref()?;
         let documents = self.session.documents();
         let st = match self.account_save.document {
             Some(id) => documents.iter().find(|state| state.doc.id == id)?,
