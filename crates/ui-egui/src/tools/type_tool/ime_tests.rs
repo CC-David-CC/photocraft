@@ -16,12 +16,24 @@ use crate::canvas::testing;
 fn app() -> Box<PhotocraftApp> {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     app.session.execute("file.new", json!({"width": 400, "height": 200})).unwrap();
+    start_typing(&mut app);
+    app
+}
+
+fn account_app() -> Box<PhotocraftApp> {
+    let services = crate::Services { account_save: Some(Box::new(|_, _| panic!("an active composition must not be written"))), ..Default::default() };
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+    app.start_account_document(None, Some(json!({"width":400,"height":200}))).unwrap();
+    start_typing(&mut app);
+    app
+}
+
+fn start_typing(app: &mut PhotocraftApp) {
     app.sync_views();
     app.ui.tool = crate::state::Tool::Type;
-    click(&mut app, 50.0, 100.0, Modifiers::NONE);
-    testing::frame(&mut app);
-    type_keys(&mut app, "abc");
-    app
+    click(app, 50.0, 100.0, Modifiers::NONE);
+    testing::frame(app);
+    type_keys(app, "abc");
 }
 
 fn layer_text(app: &PhotocraftApp) -> String {
@@ -131,8 +143,7 @@ fn document_replacement_cannot_reuse_the_previous_documents_reset() {
 
 #[test]
 fn account_recovery_preserves_the_previous_snapshot_during_a_live_type_edit() {
-    let mut app = app();
-    app.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let mut app = account_app();
     let before = app.account_project_state().unwrap();
     let snapshot = app.capture_account_recovery(before.document, before.recovery_revision).unwrap();
     ime(&mut app, preedit("に"));
@@ -151,8 +162,7 @@ fn account_recovery_preserves_the_previous_snapshot_during_a_live_type_edit() {
 
 #[test]
 fn account_save_leaves_active_text_composition_in_the_editor() {
-    let mut app = app();
-    app.services.account_save = Some(Box::new(|_, _| panic!("active composition must not be written")));
+    let mut app = account_app();
     ime(&mut app, preedit("に"));
     assert!(app.account_type_composing());
     let identity = |app: &PhotocraftApp| {
