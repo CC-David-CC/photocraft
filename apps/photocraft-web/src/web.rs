@@ -170,6 +170,7 @@ pub fn start() {
                         app,
                         inbox,
                         place_inbox,
+                        pending_drops: Vec::new(),
                         drop_reads: Rc::default(),
                         host,
                         unsaved,
@@ -401,8 +402,7 @@ async fn fetch_bytes(url: &str, integrity: Option<&str>) -> Result<Vec<u8>, Stri
     Ok(js_sys::Uint8Array::new(&body).to_vec())
 }
 
-/// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously,
-/// so the app's own drop path can't handle them) and feed them through the inboxes.
+/// The browser shell. WebOS routes imports to their owning account window.
 struct WebShell {
     app: Box<PhotocraftApp>,
     host: Option<AccountHost>,
@@ -410,6 +410,8 @@ struct WebShell {
     inbox: Inbox,
     /// Dropped files to place on the active document's canvas.
     place_inbox: PlaceInbox,
+    /// Files claimed for account routing before the framework observes the input.
+    pending_drops: Vec<egui::DroppedFileHandle>,
     drop_reads: Rc<Cell<usize>>,
     /// Read by the `beforeunload` listener ([`guard_unload`]).
     unsaved: Arc<AtomicBool>,
@@ -425,7 +427,7 @@ struct WebShell {
 impl WebShell {
     fn closing(&mut self, ctx: &egui::Context, after_ui: bool) -> bool {
         let Some(host) = self.host.as_ref() else { return false };
-        let pending = || browser_work_pending(ctx, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets);
+        let pending = || browser_work_pending(&self.pending_drops, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets);
         match host.apply_close(&mut self.app, ctx, after_ui, pending) {
             Ok(closing) => closing,
             Err(error) => {
@@ -504,9 +506,15 @@ impl WebShell {
     }
 }
 
-fn browser_work_pending(ctx: &egui::Context, reads: &Cell<usize>, open: &Inbox, place: &PlaceInbox, presets: &crate::preset_bridge::Bridge) -> bool {
+fn browser_work_pending(
+    drops: &[egui::DroppedFileHandle],
+    reads: &Cell<usize>,
+    open: &Inbox,
+    place: &PlaceInbox,
+    presets: &crate::preset_bridge::Bridge,
+) -> bool {
     reads.get() != 0
-        || ctx.input(|i| !i.raw.dropped_files.is_empty())
+        || !drops.is_empty()
         || !open.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
         || !place.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
         || presets.unsaved()
@@ -524,6 +532,11 @@ impl eframe::App for WebShell {
             raw_input.hovered_files.clear();
             return;
         }
+        // The framework reads standalone drops, including browser File bytes. An account
+        // drop has a different destination, so claim it before the framework reads it too.
+        if self.host.is_some() {
+            self.pending_drops.append(&mut raw_input.dropped_files);
+        }
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
@@ -534,7 +547,7 @@ impl eframe::App for WebShell {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(host) = self.host.as_ref() {
-            let pending = || browser_work_pending(ctx, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets);
+            let pending = || browser_work_pending(&self.pending_drops, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets);
             if let Err(error) = host.apply_session(&self.app, pending) {
                 log::warn!("PhotoCraft could not report the account session pause: {error}");
             }
@@ -556,7 +569,7 @@ impl eframe::App for WebShell {
         {
             log::warn!("PhotoCraft could not report its account recovery snapshot: {error}");
         }
-        let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        let dropped = std::mem::take(&mut self.pending_drops);
         if !dropped.is_empty() {
             let names: Vec<String> =
                 dropped.iter().map(|f| f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into())).collect();
@@ -622,7 +635,8 @@ impl eframe::App for WebShell {
         self.serve_fonts(ctx);
         self.app.logic_frame(ctx, frame);
         if let Some(host) = self.host.as_ref()
-            && let Err(error) = host.apply_operation(&mut self.app, browser_work_pending(ctx, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets))
+            && let Err(error) =
+                host.apply_operation(&mut self.app, browser_work_pending(&self.pending_drops, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets))
         {
             log::warn!("PhotoCraft could not report its account document operation: {error}");
         }
@@ -684,8 +698,8 @@ impl eframe::App for WebShell {
         self.save_presets(ui.ctx());
         if !self.closing(ui.ctx(), true)
             && let Some(host) = self.host.as_ref()
-            && let Err(error) =
-                host.publish_project_state(&self.app, browser_work_pending(ui.ctx(), &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets))
+            && let Err(error) = host
+                .publish_project_state(&self.app, browser_work_pending(&self.pending_drops, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets))
         {
             log::warn!("PhotoCraft could not report its account project state: {error}");
         }
