@@ -37,6 +37,476 @@ fn identity(app: &PhotocraftApp) -> (String, Option<String>, u64, u64) {
 }
 
 #[test]
+fn account_open_adopts_the_decoded_project_once_and_never_opens_invalid_bytes() {
+    let source = app();
+    let original = &source.session.active().unwrap().doc;
+    let bytes = photocraft_format::save_to_bytes(original, &Default::default()).unwrap();
+    let mut editor = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+    assert!(editor.start_account_document(Some(("Pictures/Broken.pcraft", b"broken")), None).is_err());
+    assert!(editor.start_account_document(Some(("../Outside.pcraft", &bytes)), None).is_err());
+    assert!(editor.session.documents().is_empty());
+
+    let path = "Pictures/Copy.pcraft";
+    let (id, revision) = editor.start_account_document(Some((path, &bytes)), None).unwrap();
+    let live = editor.session.active().unwrap();
+    assert_eq!(live.path.as_deref(), Some(path));
+    assert_eq!(live.doc.id, id);
+    assert_eq!(live.saved_revision, revision);
+    assert_eq!(live.doc.name, "Copy.pcraft");
+    assert_eq!(live.doc.layers.len(), original.layers.len());
+    assert_eq!(live.doc.size, original.size);
+    assert!(!live.is_dirty());
+    assert!(editor.start_account_document(None, None).is_err());
+    assert_eq!(editor.session.documents().len(), 1);
+}
+
+#[test]
+fn account_import_uses_the_native_decoder_without_a_saved_binding() {
+    let mut source = app();
+    let original = &source.session.active().unwrap().doc;
+    let bytes = photocraft_format::save_to_bytes(original, &Default::default()).unwrap();
+    let mut editor = PhotocraftApp::new(
+        Session::new(),
+        Services { import: source.services.import.take(), account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() },
+    );
+    assert!(editor.start_account_import("Broken.png", b"broken").is_err());
+    assert!(editor.session.documents().is_empty());
+    editor.start_account_import("Local.pcraft", &bytes).unwrap();
+    let (id, _) = editor.finish_account_import().unwrap().unwrap();
+    let live = editor.session.active().unwrap();
+    assert_eq!(live.path, None);
+    assert_eq!(live.doc.size, original.size);
+    assert_eq!(live.doc.layers.len(), original.layers.len());
+    assert!(live.is_dirty());
+    assert!(editor.capture_account_recovery(id, editor.account_project_state().unwrap().recovery_revision).is_ok());
+    assert!(editor.open_bytes("Second.pcraft", &bytes).is_err());
+    assert_eq!(editor.session.documents().len(), 1);
+    assert_eq!(editor.session.active().unwrap().doc.id, id);
+}
+
+#[test]
+fn account_linked_asset_can_be_replaced_with_embedded_contents() {
+    use photocraft_doc::{LayerContent, SmartSource};
+    use std::sync::Arc;
+
+    let mut source = app();
+    let png = photocraft_io::export(&source.session.active().unwrap().doc, "art.png", &Default::default()).unwrap().bytes;
+    source.place_bytes("art.png", png.clone(), Some("/legacy/graphics/art.png".into())).unwrap();
+    let original = source.session.active().unwrap();
+    let layer_id = original.active_layer.unwrap();
+    let LayerContent::Smart(smart) = &original.doc.layer(layer_id).unwrap().content else { panic!("expected a linked smart object") };
+    let placement = smart.placement_json();
+    assert!(smart.cache.is_some());
+    let project = photocraft_format::save_to_bytes(&original.doc, &Default::default()).unwrap();
+
+    let mut editor = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+    editor.start_account_document(Some(("Pictures/Legacy.pcraft", &project)), None).unwrap();
+    assert!(editor.ui.status.contains("Replace Contents"));
+    assert!(!editor.ui.status.contains("/legacy/graphics"));
+    let open = editor.session.active().unwrap();
+    assert!(!open.is_dirty());
+    let LayerContent::Smart(linked) = &open.doc.layer(layer_id).unwrap().content else { panic!("expected preserved linked layer") };
+    assert!(linked.cache.is_some());
+    assert_eq!(linked.placement_json(), placement);
+
+    photocraft_engine::smart_cmds::replace_contents_bytes(&mut editor.session, layer_id, "art.png", png.clone()).unwrap();
+    let edited = editor.session.active().unwrap();
+    assert!(edited.is_dirty());
+    let saved = photocraft_format::save_to_bytes(&edited.doc, &Default::default()).unwrap();
+    let recovered = photocraft_format::load_from_bytes(&saved).unwrap();
+    let LayerContent::Smart(portable) = &recovered.layer(layer_id).unwrap().content else { panic!("expected embedded coverage") };
+    assert_eq!(portable.source, SmartSource::Embedded { file_name: "art.png".into(), bytes: Arc::new(png) });
+    assert_eq!(portable.placement_json(), placement);
+}
+
+#[test]
+fn account_state_keeps_dirty_smart_object_work_bound_to_the_project() {
+    let mut fixture = app();
+    fixture.run("layer.newFillLayer.pattern", json!({"pattern":"Bricks"})).unwrap();
+    fixture.run("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    let document = &fixture.session.active().unwrap().doc;
+    let smart_layer = fixture.session.active().unwrap().active_layer.unwrap();
+    let bytes = photocraft_format::save_to_bytes(document, &Default::default()).unwrap();
+    let mut editor = PhotocraftApp::new(
+        Session::new(),
+        Services {
+            account_save: Some(Box::new(|_, _| panic!("smart object Save must update its parent in memory"))),
+            account_window_close: Some(Box::new(|| panic!("closing the smart tab must keep the account window"))),
+            ..Default::default()
+        },
+    );
+    let project = "Pictures/Project.pcraft";
+    let context = egui::Context::default();
+    let (root, revision) = editor.start_account_document(Some((project, &bytes)), None).unwrap();
+    editor.run("layer.smartObjects.editContents", json!({"layer":smart_layer.0})).unwrap();
+    editor.run("layer.new.layer", json!({"name":"Nested edit"})).unwrap();
+    let state = editor.account_project_state().unwrap();
+    assert_eq!((state.document, state.revision), (root, revision));
+    assert!(state.dirty && state.operation_pending);
+    assert!(state.capturable && !state.autosave_eligible);
+    assert!(editor.check_account_pause(root, revision, true, false).is_err());
+    assert!(editor.execute_account_operation(root, Some(project), "document.inspect", json!({})).is_err());
+    assert!(editor.save_as(Some("Pictures/Other.pcraft".into())).unwrap_err().contains("smart object"));
+
+    editor.run("layer.new.layer", json!({"name":"Second nested edit"})).unwrap();
+    assert!(editor.capture_account_recovery(root, state.recovery_revision).is_err());
+    let text_layer = editor.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
+    crate::type_tool::edit_active(&mut editor, &ctx).unwrap();
+    let group = editor.ui.text_edit.as_ref().unwrap().session.clone();
+    editor.run("type.edit", json!({"layer":text_layer,"text":"Pending","coalesce":group})).unwrap();
+    let state = editor.account_project_state().unwrap();
+    assert_eq!(state.revision, revision);
+    assert!(state.capturable && state.unfinished_edit);
+    let original_child = editor.session.active().unwrap().doc.clone();
+    let draft = editor.capture_account_recovery(root, state.recovery_revision).unwrap();
+    assert_eq!(editor.account_project_state(), Some(state));
+    let mut restored = PhotocraftApp::new(
+        Session::new(),
+        Services { account_save: Some(Box::new(|_, _| panic!("recovery must not save to the account"))), ..Default::default() },
+    );
+    assert!(restored.start_account_recovery(Some(project), &draft[..draft.len() - 1]).is_err());
+    assert!(restored.session.documents().is_empty());
+    let (restored_root, _) = restored.start_account_recovery(Some(project), &draft).unwrap();
+    assert_eq!(restored.session.documents().len(), 2);
+    let restored_child = restored.session.active().unwrap();
+    assert!(restored_child.is_dirty());
+    assert_eq!(restored_child.doc.layers.len(), original_child.layers.len());
+    assert_eq!(restored_child.doc.id, original_child.id);
+    assert!(restored_child.path.is_none());
+    assert_eq!(restored.ui.text_edit.as_ref().unwrap().layer, text_layer);
+    crate::type_tool::cancel(&mut restored);
+    let recovered_layer = restored.session.active().unwrap().doc.layer(photocraft_doc::LayerId(text_layer)).unwrap();
+    let photocraft_doc::LayerContent::Text(text) = &recovered_layer.content else { panic!("restored text layer") };
+    assert_eq!(text.text, "Before");
+    menus::invoke(&mut restored, &context, "file.save", json!({})).unwrap();
+    let root_state = restored.session.documents().iter().find(|tab| tab.doc.id == restored_root).unwrap();
+    assert!(root_state.is_dirty());
+    assert_eq!(root_state.path.as_deref(), Some(project));
+
+    crate::type_tool::commit(&mut editor);
+    menus::invoke(&mut editor, &context, "file.save", json!({})).unwrap();
+    assert!(!editor.session.active().unwrap().is_dirty());
+    menus::invoke(&mut editor, &context, "file.close", json!({})).unwrap();
+    let state = editor.account_project_state().unwrap();
+    assert_eq!(state.document, root);
+    assert!(state.revision > revision && state.dirty && state.capturable && state.autosave_eligible);
+    let before_discard = editor.capture_account_recovery(root, state.recovery_revision).unwrap();
+
+    editor.run("layer.smartObjects.editContents", json!({"layer":smart_layer.0})).unwrap();
+    editor.run("layer.new.layer", json!({"name":"Discard this edit"})).unwrap();
+    menus::invoke(&mut editor, &context, "file.close", json!({})).unwrap();
+    crate::discard_ui::answer_choice(&mut editor, &context, "cancel", false).unwrap();
+    assert_eq!(editor.session.documents().len(), 2);
+    menus::invoke(&mut editor, &context, "file.close", json!({})).unwrap();
+    crate::discard_ui::answer_choice(&mut editor, &context, "dontSave", false).unwrap();
+    assert_eq!(editor.session.documents().len(), 1);
+    let after = editor.account_project_state().unwrap();
+    assert_eq!(after.revision, state.revision);
+    assert_eq!(editor.capture_account_recovery(root, after.recovery_revision).unwrap(), before_discard);
+}
+
+#[test]
+fn account_operation_uses_the_native_layer_identity_and_protects_active_edits() {
+    let mut editor = app();
+    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let live = editor.session.active().unwrap();
+    let document = live.doc.id;
+    let layer = live.active_layer.unwrap();
+    let state = editor.execute_account_operation(document, None, "document.inspect", json!({})).unwrap();
+    assert!(state["layers"].as_array().unwrap().iter().any(|entry| entry["id"] == layer.0.to_string()));
+    let rename = json!({"layerId":layer.0.to_string(),"name":" Approved rename "});
+    assert!(editor.execute_account_operation(document, Some("Pictures/Other.pcraft"), "layer.rename", rename.clone()).is_err());
+    assert!(editor.execute_account_operation(document, None, "layer.delete", rename.clone()).is_err());
+    editor.execute_account_operation(document, None, "layer.rename", rename.clone()).unwrap();
+    assert_eq!(editor.session.active().unwrap().doc.layer(layer).unwrap().name, "Approved rename");
+
+    let ctx = egui::Context::default();
+    editor.set_account_editor_context(&ctx);
+    editor.layers_rename = Some(layer);
+    let state = editor.account_project_state().unwrap();
+    assert!(state.unfinished_edit && !state.capturable && !state.autosave_eligible);
+    assert!(editor.request_account_close(true).is_err());
+    assert!(editor.execute_account_operation(document, None, "layer.rename", rename).unwrap_err().contains("Finish the active"));
+    editor.layers_rename = None;
+    assert!(!editor.account_project_state().unwrap().unfinished_edit);
+
+    editor.run("type.create", json!({"text":"Human edit","x":1,"y":1})).unwrap();
+    crate::type_tool::edit_active(&mut editor, &ctx).unwrap();
+    let changed = json!({"layerId":layer.0.to_string(),"name":"Blocked rename"});
+    assert!(editor.execute_account_operation(document, None, "layer.rename", changed).unwrap_err().contains("Finish the active"));
+    assert_eq!(editor.session.active().unwrap().doc.layer(layer).unwrap().name, "Approved rename");
+}
+
+#[test]
+fn account_open_creates_a_clean_untitled_document_through_file_new() {
+    let mut editor = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+    let (id, revision) = editor.start_account_document(None, Some(json!({"width": 32, "height": 24}))).unwrap();
+    let live = editor.session.active().unwrap();
+    assert_eq!(live.doc.id, id);
+    assert_eq!(live.revision, revision);
+    assert!(live.path.is_none());
+    assert_eq!(live.doc.size, photocraft_geom::Size::new(32, 24));
+    assert!(!editor.has_unsaved_work());
+}
+
+#[test]
+fn account_recovery_round_trips_layers_as_unsaved_without_changing_the_live_editor() {
+    let mut source = app();
+    source.services.account_save = Some(Box::new(|_, _| panic!("recovery must not save to the account")));
+    let before = identity(&source);
+    let live = source.session.active().unwrap();
+    let (document, size, layers) = (live.doc.id, live.doc.size, live.doc.layers.len());
+    let revision = source.account_project_state().unwrap().recovery_revision;
+    assert!(source.capture_account_recovery(document, revision - 1).is_err());
+    let bytes = source.capture_account_recovery(document, revision).unwrap();
+    assert_eq!(identity(&source), before);
+
+    for path in [None, Some("Pictures/Layered.pcraft")] {
+        let mut recovered = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+        assert!(recovered.start_account_recovery(path, b"invalid").is_err());
+        assert!(recovered.start_account_recovery(Some("../wrong.pcraft"), &bytes).is_err());
+        assert!(recovered.session.documents().is_empty());
+        let admitted = recovered.start_account_recovery(path, &bytes).unwrap();
+        let active = recovered.session.active().unwrap();
+        assert_eq!(admitted, (active.doc.id, active.revision));
+        assert_eq!(active.doc.size, size);
+        assert_eq!(active.doc.layers.len(), layers);
+        assert_eq!(active.path.as_deref(), path);
+        assert!(active.is_dirty());
+        assert!(recovered.start_account_recovery(None, &bytes).is_err());
+    }
+}
+
+#[test]
+fn account_recovery_preserves_the_previous_snapshot_during_a_live_type_edit() {
+    let mut source = app();
+    source.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let state = source.session.active().unwrap();
+    let (document, revision) = (state.doc.id, state.revision);
+    source.ui.text_edit = Some(crate::state::TextEdit {
+        layer: state.active_layer.unwrap().0,
+        document: Some(document.0),
+        caret: 0,
+        anchor: 0,
+        session: "pending-type".into(),
+        created: false,
+        mask: false,
+        dragging: false,
+        resize: None,
+        preedit: Some((0, 1)),
+    });
+    let recovery_revision = source.account_project_state().unwrap().recovery_revision;
+    assert!(source.capture_account_recovery(document, recovery_revision).is_err());
+    assert_eq!(source.ui.text_edit.as_ref().unwrap().preedit, Some((0, 1)));
+    assert_eq!(source.session.active().unwrap().revision, revision);
+}
+
+#[test]
+fn account_save_leaves_active_text_composition_in_the_editor() {
+    let mut source = app();
+    source.services.account_save = Some(Box::new(|_, _| panic!("active composition must not be written")));
+    source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap();
+    crate::type_tool::edit_active(&mut source).unwrap();
+    source.ui.text_edit.as_mut().unwrap().preedit = Some((0, 1));
+    let path = "Pictures/Layered.pcraft";
+    let context = egui::Context::default();
+    let before = identity(&source);
+    for (command, params) in [("file.saveAs", json!({})), ("file.save", json!({"path":path}))] {
+        let error = menus::invoke(&mut source, &context, command, params).unwrap_err();
+        assert!(error.contains("text composition"));
+    }
+    let settings = source.save_settings();
+    let error = source.write_document(path.into(), &settings, false).unwrap_err();
+    assert!(error.contains("text composition"));
+    assert_eq!(identity(&source), before);
+    assert!(!source.file_dialog_open());
+    assert_eq!(source.ui.text_edit.as_ref().unwrap().preedit, Some((0, 1)));
+}
+
+#[test]
+fn account_recovery_restores_pending_type_and_its_native_cancel_baseline() {
+    let mut source = app();
+    source.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let layer = source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
+    crate::type_tool::edit_active(&mut source).unwrap();
+    let key = source.ui.text_edit.as_ref().unwrap().session.clone();
+    source.run("type.edit", json!({"layer":layer,"text":"Pending","coalesce":key})).unwrap();
+    let state = source.account_project_state().unwrap();
+    assert!(state.dirty && state.capturable);
+    let bytes = source.capture_account_recovery(state.document, state.recovery_revision).unwrap();
+    assert_eq!(source.account_project_state(), Some(state));
+    assert!(source.ui.text_edit.is_some());
+
+    let mut restored = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+    restored.start_account_recovery(None, &bytes).unwrap();
+    assert_eq!(restored.ui.text_edit.as_ref().unwrap().layer, layer);
+    let text = |app: &PhotocraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        let photocraft_doc::LayerContent::Text(text) = &doc.layer(photocraft_doc::LayerId(layer)).unwrap().content else {
+            panic!("Expected editable text layer");
+        };
+        text.text.clone()
+    };
+    assert_eq!(text(&restored), "Pending");
+    crate::type_tool::cancel(&mut restored);
+    assert_eq!(text(&restored), "Before");
+    assert!(restored.ui.text_edit.is_none());
+    assert_eq!(text(&source), "Pending");
+}
+
+#[test]
+fn account_autosave_captures_only_the_exact_named_edit_without_a_dialog_or_action_step() {
+    let mut source = app();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let writes = requests.clone();
+    source.services.account_save = Some(Box::new(move |request, _| {
+        writes.borrow_mut().push(request.clone());
+        Ok(())
+    }));
+    let path = "Pictures/Layered.pcraft";
+    let state = source.account_project_state().unwrap();
+    assert!(!source.begin_account_autosave(state.document, state.revision, path).unwrap(), "an untitled document needs an explicit Save");
+    source.session.active_mut().unwrap().path = Some(path.into());
+    let layer = source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
+    crate::type_tool::edit_active(&mut source).unwrap();
+    let key = source.ui.text_edit.as_ref().unwrap().session.clone();
+    source.run("type.edit", json!({"layer":layer,"text":"Pending","coalesce":key})).unwrap();
+    let typing = source.account_project_state().unwrap();
+    assert!(typing.capturable && !typing.autosave_eligible);
+    assert!(!source.begin_account_autosave(typing.document, typing.revision, path).unwrap());
+    assert!(source.ui.text_edit.is_some());
+    crate::type_tool::commit(&mut source);
+    let current = source.account_project_state().unwrap();
+    let journal = source.session.journal.len();
+    assert!(!source.begin_account_autosave(current.document, current.revision - 1, path).unwrap());
+    assert!(!source.begin_account_autosave(current.document, current.revision, "Pictures/Other.pcraft").unwrap());
+    assert!(source.begin_account_autosave(current.document, current.revision, path).unwrap());
+    assert!(!source.file_dialog_open());
+    assert_eq!(source.session.journal.len(), journal);
+    let request = requests.borrow().first().unwrap().clone();
+    assert_eq!((request.document, request.revision, request.path.as_str()), (current.document, current.revision, path));
+    assert!(source.session.active().unwrap().is_dirty());
+    assert!(!source.begin_account_autosave(current.document, current.revision, path).unwrap());
+    assert_eq!(requests.borrow().len(), 1);
+    source.finish_account_save(&request, Ok(()), &egui::Context::default()).unwrap();
+    assert!(!source.session.active().unwrap().is_dirty());
+}
+
+#[test]
+fn account_session_pause_checks_the_reviewed_revision_and_pending_native_work() {
+    let mut source = app();
+    source.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let current = source.account_project_state().unwrap();
+    let check =
+        |app: &PhotocraftApp, state: crate::AccountProjectState| app.check_account_pause(state.document, state.revision, state.dirty, state.unfinished_edit);
+    assert!(check(&source, current).is_ok(), "the exact reviewed dirty revision can be held");
+    assert!(check(&source, crate::AccountProjectState { dirty: false, ..current }).is_err());
+    source.run("layer.new.layer", json!({})).unwrap();
+    assert!(check(&source, current).is_err(), "a later edit invalidates the review");
+    let path = "Pictures/Layered.pcraft";
+    source.session.active_mut().unwrap().path = Some(path.into());
+    let current = source.account_project_state().unwrap();
+    assert!(source.begin_account_autosave(current.document, current.revision, path).unwrap());
+    assert!(check(&source, current).is_err(), "a pending save cannot be frozen");
+}
+
+#[test]
+fn account_session_save_requires_review_and_can_commit_an_ordinary_type_edit() {
+    let mut source = app();
+    let request = Rc::new(RefCell::new(None));
+    let received = request.clone();
+    source.services.account_save = Some(Box::new(move |ticket, _| {
+        *received.borrow_mut() = Some(ticket.clone());
+        Ok(())
+    }));
+    let layer = source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
+    crate::type_tool::edit_active(&mut source).unwrap();
+    let key = source.ui.text_edit.as_ref().unwrap().session.clone();
+    source.run("type.edit", json!({"layer":layer,"text":"Reviewed","coalesce":key})).unwrap();
+    let current = source.account_project_state().unwrap();
+    let path = "Pictures/Reviewed.pcraft";
+    assert!(!source.begin_account_session_save(current.document, current.revision - 1, path).unwrap());
+    assert!(source.ui.text_edit.is_some());
+    assert!(source.begin_account_session_save(current.document, current.revision, path).unwrap());
+    assert!(source.ui.text_edit.is_none());
+    assert!(source.session.active().unwrap().is_dirty());
+    let save = request.borrow().clone().unwrap();
+    assert_eq!(save.document, current.document);
+    assert_eq!(save.path, path);
+    source.finish_account_save(&save, Ok(()), &egui::Context::default()).unwrap();
+    assert!(!source.session.active().unwrap().is_dirty());
+}
+
+#[test]
+fn account_save_captures_real_layered_bytes_and_adopts_only_the_confirmed_revision() {
+    let mut app = app();
+    let out = Rc::new(RefCell::new(None));
+    let receipt = out.clone();
+    app.services.account_save = Some(Box::new(move |request, bytes| {
+        *receipt.borrow_mut() = Some((request.clone(), bytes));
+        Ok(())
+    }));
+    let ctx = egui::Context::default();
+    let path = "Projects/Layered.pcraft";
+    let initial = identity(&app);
+    let value = menus::invoke(&mut app, &ctx, "file.saveAs", json!({"path":path})).unwrap();
+    assert_eq!(value["pending"], true);
+    assert_eq!(identity(&app), initial);
+    let (request, bytes) = out.borrow_mut().take().unwrap();
+    let decoded = photocraft_io::import("Layered.pcraft", &bytes).unwrap();
+    let captured = app.session.active().unwrap();
+    assert_eq!(decoded.document.layers.len(), captured.doc.layers.len());
+    assert_eq!(decoded.document.size, captured.doc.size);
+    assert!(app.save_as(Some(path.into())).is_err());
+    let mut foreign = request.clone();
+    foreign.ticket += 1;
+    assert!(app.finish_account_save(&foreign, Ok(()), &ctx).is_err());
+    let mut other_path = request.clone();
+    other_path.path = "Projects/Other.pcraft".into();
+    assert!(app.finish_account_save(&other_path, Ok(()), &ctx).is_err());
+
+    app.run("layer.new.layer", json!({})).unwrap();
+    app.finish_account_save(&request, Ok(()), &ctx).unwrap();
+    let saved = app.session.active().unwrap();
+    assert_eq!(saved.doc.id, request.document);
+    assert_eq!(saved.path.as_deref(), Some(path));
+    assert_eq!(saved.doc.name, "Layered.pcraft");
+    assert_eq!(saved.saved_revision, request.revision);
+    assert!(saved.is_dirty());
+    assert_eq!(saved.doc.layers.len(), decoded.document.layers.len() + 1);
+    assert!(app.finish_account_save(&request, Ok(()), &ctx).is_err());
+}
+
+#[test]
+fn failed_account_save_retains_the_committed_binding_and_allows_a_new_ticket() {
+    let mut app = app();
+    app.save_as(Some("Projects/Original.pcraft".into())).unwrap();
+    app.run("layer.new.layer", json!({})).unwrap();
+    let before = identity(&app);
+    let out = Rc::new(RefCell::new(None));
+    let receipt = out.clone();
+    app.services.account_save = Some(Box::new(move |request, _| {
+        *receipt.borrow_mut() = Some(request.clone());
+        Ok(())
+    }));
+    let ctx = egui::Context::default();
+    assert!(app.save_as(Some("../Outside.pcraft".into())).is_err());
+    assert!(app.save_as(Some("Projects/Flat.psd".into())).is_err());
+    assert!(out.borrow().is_none());
+    let path = Some("Projects/Recovered.pcraft".into());
+    app.save_as(path.clone()).unwrap();
+    let failed = out.borrow().clone().unwrap();
+    assert!(app.finish_account_save(&failed, Err("Write conflict".into()), &ctx).is_err());
+    assert_eq!(identity(&app), before);
+    app.save_as(path).unwrap();
+    let retry = out.borrow().clone().unwrap();
+    assert_ne!(retry.ticket, failed.ticket);
+    assert!(app.finish_account_save(&failed, Ok(()), &ctx).is_err());
+    app.finish_account_save(&retry, Ok(()), &ctx).unwrap();
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("Projects/Recovered.pcraft"));
+}
+
+#[test]
 fn save_settings_share_only_the_open_documents_native_cache() {
     let mut app = app();
     let first = app.save_settings().io_options().pcraft_cache.unwrap();

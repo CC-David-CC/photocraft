@@ -14,6 +14,7 @@ use photocraft_ui_egui::theme::AppTheme;
 use photocraft_ui_egui::{FileDialogAnswer, FileDialogRequest, PhotocraftApp, Services};
 use wasm_bindgen::JsCast as _;
 
+use crate::account_host::{self, AccountHost, Parent};
 use crate::preset_bridge::{ActionRecovery, SaveWarning};
 
 type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -61,6 +62,24 @@ pub fn start() {
             return;
         };
         let q = query();
+        let params = web_sys::UrlSearchParams::new_with_str(&q).ok();
+        let hosted = params.as_ref().and_then(|p| p.get("host")).as_deref() == Some("webos-account");
+        let (parent, profile) = if hosted {
+            let profile = params
+                .and_then(|p| p.get("profile"))
+                .filter(|value| !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')));
+            match (Parent::connect(), profile) {
+                (Ok(parent), Some(profile)) => (Some(parent), Some(profile)),
+                _ => {
+                    if let Some(el) = document.get_element_by_id("photocraft_loading") {
+                        el.set_text_content(Some("PhotoCraft needs a valid WebOS account view."));
+                    }
+                    return;
+                }
+            }
+        } else {
+            (None, None)
+        };
         let force_cpu = q.contains("cpu");
         // `?free-mb=N`: the memory gates and the low-memory warning see only N MiB (diagnostics).
         if let Some(mb) = crate::diagnostics::free_mb(&q) {
@@ -75,7 +94,7 @@ pub fn start() {
         }
         // Hydrate before constructing an interactive session: a late load must never undo a
         // user deletion/reorder. Storage denial or timeout still opens a usable session.
-        let (database, presets, mut preset_warnings) = match crate::indexed_presets::load().await {
+        let (database, presets, mut preset_warnings) = match crate::indexed_presets::load(profile.as_deref()).await {
             Ok((db, bridge, warnings)) => (Some(db), bridge, warnings),
             Err(e) => {
                 let bridge = crate::preset_bridge::Bridge::default();
@@ -95,6 +114,9 @@ pub fn start() {
                 canvas,
                 options,
                 Box::new(move |cc| {
+                    if hosted {
+                        cc.egui_ctx.memory_mut(|memory| *memory = egui::Memory::default());
+                    }
                     PhotocraftApp::setup_context(&cc.egui_ctx, AppTheme::pro());
                     let inbox: Inbox = Arc::default();
                     let place_inbox: PlaceInbox = Arc::default();
@@ -104,10 +126,25 @@ pub fn start() {
                     let actions_revision = session.actions().list.revision();
                     preset_warnings.extend(warnings);
                     let drag = listen_drag(&pen_target);
-                    let mut services = services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag));
-                    let mut initial = Some(load_initial_preferences(&presets, database.is_some() && !session.actions().list.actions().is_empty()));
-                    services.load_prefs = Some(Box::new(move || initial.take().unwrap_or_else(stored_preferences)));
+                    let mut services = services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag), profile.as_deref());
+                    let host = if let Some(parent) = parent {
+                        let (host, writer) = AccountHost::install(parent, &cc.egui_ctx)?;
+                        services.account_save = Some(writer);
+                        services.account_dialog = Some(host.dialog());
+                        services.account_window_close = Some(Box::new(host.request_window_close()));
+                        services.write_unconfirmed = false;
+                        host.ready()?;
+                        Some(host)
+                    } else {
+                        None
+                    };
+                    let prefs_key = account_host::profile_key(PREFS_KEY, profile.as_deref());
+                    let mut initial = Some(load_initial_preferences(&prefs_key, &presets, database.is_some() && !session.actions().list.actions().is_empty()));
+                    services.load_prefs = Some(Box::new(move || initial.take().unwrap_or_else(|| stored_preferences(&prefs_key))));
                     let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), session, services);
+                    if host.is_some() {
+                        app.set_account_editor_context(&cc.egui_ctx);
+                    }
                     if !preset_warnings.is_empty() {
                         photocraft_ui_egui::notices::post(
                             &mut app,
@@ -126,11 +163,15 @@ pub fn start() {
                         app.set_wgpu(rs);
                     }
                     let unsaved = Arc::new(AtomicBool::new(false));
-                    guard_unload(unsaved.clone());
+                    if host.is_none() {
+                        guard_unload(unsaved.clone());
+                    }
                     Ok(Box::new(WebShell {
                         app,
                         inbox,
                         place_inbox,
+                        drop_reads: Rc::default(),
+                        host,
                         unsaved,
                         served,
                         database,
@@ -364,10 +405,12 @@ async fn fetch_bytes(url: &str, integrity: Option<&str>) -> Result<Vec<u8>, Stri
 /// so the app's own drop path can't handle them) and feed them through the inboxes.
 struct WebShell {
     app: Box<PhotocraftApp>,
+    host: Option<AccountHost>,
     /// Dropped files to open as documents.
     inbox: Inbox,
     /// Dropped files to place on the active document's canvas.
     place_inbox: PlaceInbox,
+    drop_reads: Rc<Cell<usize>>,
     /// Read by the `beforeunload` listener ([`guard_unload`]).
     unsaved: Arc<AtomicBool>,
     served: Served,
@@ -380,6 +423,18 @@ struct WebShell {
 }
 
 impl WebShell {
+    fn closing(&mut self, ctx: &egui::Context, after_ui: bool) -> bool {
+        let Some(host) = self.host.as_ref() else { return false };
+        let pending = || browser_work_pending(ctx, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets);
+        match host.apply_close(&mut self.app, ctx, after_ui, pending) {
+            Ok(closing) => closing,
+            Err(error) => {
+                log::warn!("PhotoCraft could not report its account close result: {error}");
+                false
+            }
+        }
+    }
+
     fn save_presets(&mut self, ctx: &egui::Context) {
         let session = &self.app.session;
         if self.actions_revision != session.actions().list.revision() {
@@ -449,8 +504,26 @@ impl WebShell {
     }
 }
 
+fn browser_work_pending(ctx: &egui::Context, reads: &Cell<usize>, open: &Inbox, place: &PlaceInbox, presets: &crate::preset_bridge::Bridge) -> bool {
+    reads.get() != 0
+        || ctx.input(|i| !i.raw.dropped_files.is_empty())
+        || !open.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+        || !place.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+        || presets.unsaved()
+}
+
 impl eframe::App for WebShell {
+    fn persist_egui_memory(&self) -> bool {
+        self.host.is_none()
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.host.as_ref().is_some_and(AccountHost::session_suspended) {
+            raw_input.events.clear();
+            raw_input.dropped_files.clear();
+            raw_input.hovered_files.clear();
+            return;
+        }
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
@@ -460,6 +533,29 @@ impl eframe::App for WebShell {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(host) = self.host.as_ref() {
+            let pending = || browser_work_pending(ctx, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets);
+            if let Err(error) = host.apply_session(&self.app, pending) {
+                log::warn!("PhotoCraft could not report the account session pause: {error}");
+            }
+            if host.session_suspended() {
+                return;
+            }
+            if let Err(error) = host.apply_start(&mut self.app) {
+                log::warn!("PhotoCraft could not report account startup: {error}");
+            }
+            if let Err(error) = host.apply_save_result(&mut self.app, ctx, pending()) {
+                log::warn!("PhotoCraft could not report its account save result: {error}");
+            }
+        }
+        if self.closing(ctx, false) {
+            return;
+        }
+        if let Some(host) = self.host.as_ref()
+            && let Err(error) = host.apply_recovery_capture(&self.app)
+        {
+            log::warn!("PhotoCraft could not report its account recovery snapshot: {error}");
+        }
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         if !dropped.is_empty() {
             let names: Vec<String> =
@@ -468,8 +564,31 @@ impl eframe::App for WebShell {
             // as layers (as on the desktop), elsewhere opened.
             let places = self.app.dropped_on_canvas(ctx, &names);
             let target_doc = self.app.session.active().map(|st| st.doc.id);
-            let files: Vec<_> = dropped.into_iter().zip(names).zip(places).map(|((f, name), place)| (f, name, place, target_doc)).collect();
+            let files: Vec<_> = dropped
+                .into_iter()
+                .zip(names)
+                .zip(places)
+                .filter_map(|((file, name), place)| {
+                    if !place
+                        && !photocraft_ui_egui::preset_files_ui::is_preset_file(&name)
+                        && let Some(host) = self.host.as_ref()
+                    {
+                        let opened = file
+                            .web_file()
+                            .ok_or_else(|| "The browser did not provide the dropped file".to_owned())
+                            .and_then(|file| host.open_dropped_file(file));
+                        if let Err(error) = opened {
+                            self.app.open_failed(&name, &error);
+                        }
+                        None
+                    } else {
+                        Some((file, name, place, target_doc))
+                    }
+                })
+                .collect();
             let (inbox, place_inbox) = (self.inbox.clone(), self.place_inbox.clone());
+            let drop_reads = self.drop_reads.clone();
+            drop_reads.set(drop_reads.get() + 1);
             let ctx = ctx.clone();
             // One after another, so they open or place in the order they were dropped.
             wasm_bindgen_futures::spawn_local(async move {
@@ -496,14 +615,29 @@ impl eframe::App for WebShell {
                         Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
                     }
                 }
+                drop_reads.set(drop_reads.get() - 1);
+                ctx.request_repaint();
             });
         }
         self.serve_fonts(ctx);
         self.app.logic_frame(ctx, frame);
+        if let Some(host) = self.host.as_ref()
+            && let Err(error) = host.apply_operation(&mut self.app, browser_work_pending(ctx, &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets))
+        {
+            log::warn!("PhotoCraft could not report its account document operation: {error}");
+        }
+        if let Some(host) = self.host.as_ref()
+            && let Err(error) = host.apply_save_capture(&mut self.app)
+        {
+            log::warn!("PhotoCraft could not report the requested account save capture: {error}");
+        }
         self.save_presets(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.host.as_ref().is_some_and(AccountHost::session_suspended) || self.closing(ui.ctx(), false) {
+            return;
+        }
         // Only while a change is unsaved. Storage the browser denies from the start (a
         // sandboxed iframe, blocked site data) loses nothing until the first change, and that
         // change brings the banner with the reason.
@@ -548,10 +682,18 @@ impl eframe::App for WebShell {
         }
         self.app.ui_frame(ui, frame);
         self.save_presets(ui.ctx());
+        if !self.closing(ui.ctx(), true)
+            && let Some(host) = self.host.as_ref()
+            && let Err(error) =
+                host.publish_project_state(&self.app, browser_work_pending(ui.ctx(), &self.drop_reads, &self.inbox, &self.place_inbox, &self.presets))
+        {
+            log::warn!("PhotoCraft could not report its account project state: {error}");
+        }
     }
 }
 
-fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn) -> Services {
+fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn, profile: Option<&str>) -> Services {
+    let save_key = account_host::profile_key(PREFS_KEY, profile);
     Services {
         import: Some(Box::new(|name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions| {
             photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
@@ -601,7 +743,7 @@ fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egu
         inbox: Some(inbox),
         place_inbox: Some(place_inbox),
         cursor_pos: Some(cursor_pos),
-        save_prefs: Some(Box::new(save_local_preferences)),
+        save_prefs: Some(Box::new(move |text| save_local_preferences(&save_key, text))),
         load_gpu_memo: None,
         save_gpu_memo: None,
         shader_compiler: None,
@@ -615,15 +757,15 @@ fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-fn stored_preferences() -> Option<String> {
-    local_storage()?.get_item(PREFS_KEY).ok().flatten()
+fn stored_preferences(key: &str) -> Option<String> {
+    local_storage()?.get_item(key).ok().flatten()
 }
 
-fn load_initial_preferences(presets: &crate::preset_bridge::Bridge, legacy_definitions_loaded: bool) -> Option<String> {
+fn load_initial_preferences(key: &str, presets: &crate::preset_bridge::Bridge, legacy_definitions_loaded: bool) -> Option<String> {
     use crate::preset_bridge::ActionKeys;
     use serde_json::{Value, json};
 
-    let stored = stored_preferences();
+    let stored = stored_preferences(key);
     let mut prefs: Value = stored.as_deref().and_then(|text| serde_json::from_str(text).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     if let Some(keys) = presets.committed_action_keys().or_else(|| (!legacy_definitions_loaded).then(ActionKeys::default)) {
         // An authoritative empty map also replaces old rows. When storage could not be read,
@@ -641,15 +783,15 @@ fn load_initial_preferences(presets: &crate::preset_bridge::Bridge, legacy_defin
     }
 }
 
-fn save_local_preferences(text: &str) -> Result<(), String> {
+fn save_local_preferences(key: &str, text: &str) -> Result<(), String> {
     let storage = local_storage().ok_or("no localStorage")?;
-    let stored = storage.get_item(PREFS_KEY).map_err(|e| format!("{e:?}"))?;
+    let stored = storage.get_item(key).map_err(|e| format!("{e:?}"))?;
     let legacy = stored.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or(serde_json::Value::Null);
     let mut ordinary = serde_json::from_str(text).map_err(|e| e.to_string())?;
     // A crash before the first v2 write still needs the original legacy keys. New Action
     // bindings, including removals, belong to the same IndexedDB record as their definitions.
     crate::preset_bridge::replace_action_keys(&mut ordinary, &legacy)?;
-    storage.set_item(PREFS_KEY, &ordinary.to_string()).map_err(|e| format!("{e:?}"))
+    storage.set_item(key, &ordinary.to_string()).map_err(|e| format!("{e:?}"))
 }
 
 /// Trigger a browser download of `bytes` named after the last component of `path`.

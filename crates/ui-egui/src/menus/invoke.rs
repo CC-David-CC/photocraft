@@ -81,6 +81,30 @@ pub fn invoke(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, params: Va
     {
         authorize(id, &params)?;
     }
+    if let Some(close) = app.services.account_window_close.as_ref() {
+        if id == "file.closeOthers" && app.session.documents().len() > 1 {
+            return Err(tl!("Close the smart-object tabs individually.").into());
+        }
+        if matches!(id, "file.close" | "file.closeAll" | "file.exit") {
+            let target = match params.get("document").and_then(Value::as_u64) {
+                Some(index) if id == "file.close" => Some(app.session.documents().get(index as usize).ok_or("The PhotoCraft tab closed.")?),
+                Some(_) => None,
+                None => app.session.active_tracked(),
+            };
+            let child = target.filter(|target| id == "file.close" && app.session.smart_links.iter().any(|link| link.child == target.doc.id));
+            if let Some(child) = child {
+                if app.account_edit_in_progress(true) {
+                    return Err(tl!("Finish or cancel the current PhotoCraft edit before closing.").into());
+                }
+                if app.session.smart_links.iter().any(|link| link.parent == child.doc.id) {
+                    return Err(tl!("Close the nested smart-object tab first.").into());
+                }
+            } else {
+                close()?;
+                return Ok(Value::Null);
+            }
+        }
+    }
     // A held Type box handle applies its box before any command that may read or edit the
     // document runs; a command that edits it first would make the drag's box stale and lose it.
     if !keeps_box_drag(id) {
@@ -282,6 +306,7 @@ fn invoke_file_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, 
         }
         "layer.duplicate" if params.as_object().is_none_or(|o| o.is_empty()) => crate::duplicate_layer_ui::open(app).map(dialog_reply),
         "file.new" if params.as_object().is_none_or(|o| o.is_empty()) => Ok(dialog_reply(crate::new_doc_ui::open(app))),
+        "file.new" => app.create_project(params.clone()),
         "file.open" => {
             if let Some(path) = params.get("path").and_then(Value::as_str) {
                 open_path(app, path)
@@ -371,18 +396,14 @@ fn invoke_file_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, 
             Ok(Value::Null)
         }
         id if id.starts_with("file.openRecent.") => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                match id.rsplit('.').next().and_then(|s| s.parse::<usize>().ok()).and_then(|i| app.ui.recent_files.get(i).cloned()) {
-                    Some(p) => open_path(app, &p),
-                    None => Err("no such recent file".to_string()),
-                }
-            }
             #[cfg(target_arch = "wasm32")]
-            {
-                let _ = app;
+            if app.services.account_dialog.is_none() {
                 let message = "Open Recent is unavailable on the web";
-                Err(tl!(message).to_string())
+                return Err(tl!(message).to_string());
+            }
+            match id.rsplit('.').next().and_then(|s| s.parse::<usize>().ok()).and_then(|i| app.ui.recent_files.get(i).cloned()) {
+                Some(p) => open_path(app, &p),
+                None => Err("no such recent file".to_string()),
             }
         }
         "file.saveAs" => {

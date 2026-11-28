@@ -66,8 +66,17 @@ impl TextEditorHost for LayerHost<'_> {
     fn replace(&mut self, range: Range<usize>, text: &str, kind: EditKind) -> Option<usize> {
         // A free transform in progress commits before the text changes under it.
         crate::type_transform::finish(self.app);
-        // The engine inserts the whole text, its line breaks as `\n`.
-        insertion_style::replace(self.app, range.start, range.end, text, kind).then(|| insertion_style::stored_chars(text))
+        let replaced = insertion_style::replace(self.app, range.start, range.end, text, kind);
+        if replaced && self.app.services.account_save.is_some() {
+            match kind {
+                EditKind::Composing => {
+                    self.app.account_save.composing_type_session = self.app.ui.text_edit.as_ref().filter(|_| !text.is_empty()).map(|edit| edit.session.clone());
+                }
+                EditKind::Committed | EditKind::Typed | EditKind::Pasted => self.app.account_save.composing_type_session = None,
+                _ => {}
+            }
+        }
+        replaced.then(|| insertion_style::stored_chars(text))
     }
 
     fn hit(&mut self, at: Point) -> (usize, usize) {

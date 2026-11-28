@@ -41,8 +41,13 @@ pub enum FileDialogRequest {
     Save { suggested: String },
 }
 
+pub enum AccountDialogRequest {
+    Open { path: Option<String> },
+    New { settings: Value },
+    Save { suggested: String },
+}
+
 /// The user's choice in a web dialog (a cancelled dialog answers `None`).
-#[cfg(target_arch = "wasm32")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileDialogAnswer {
     /// The chosen files on disk; the app reads them.
@@ -62,13 +67,11 @@ pub enum FileDialogAnswer {
 
 /// Hands a web dialog's answer to the app and wakes it, from any thread. Dropping it unanswered
 /// counts as Cancel.
-#[cfg(target_arch = "wasm32")]
 pub struct FileDialogReply {
     tx: std::sync::mpsc::Sender<Option<FileDialogAnswer>>,
     ctx: egui::Context,
 }
 
-#[cfg(target_arch = "wasm32")]
 impl FileDialogReply {
     /// Answers the dialog.
     pub fn send(self, answer: Option<FileDialogAnswer>) {
@@ -81,19 +84,21 @@ impl FileDialogReply {
 /// Show a web file dialog and return at once, answering through the reply when the user is done.
 #[cfg(target_arch = "wasm32")]
 pub type FileDialogFn = Box<dyn FnMut(FileDialogRequest, Option<&eframe::Frame>, FileDialogReply)>;
+pub type AccountDialogFn = Box<dyn FnMut(AccountDialogRequest, FileDialogReply)>;
 
 /// What to do with the answer. It runs with the user's files only: Cancel and an unavailable
 /// dialog end in `Err` before it.
 type Then = Box<dyn FnOnce(&mut PhotocraftApp, Picked) -> Result<Value, String>>;
 
+enum PendingPick {
+    #[cfg(not(target_arch = "wasm32"))]
+    Native(PickId),
+    Channel(std::sync::mpsc::Receiver<Option<FileDialogAnswer>>),
+}
+
 /// The file dialog in progress.
 pub(crate) struct Pending {
-    /// The service's ticket for the pick.
-    #[cfg(not(target_arch = "wasm32"))]
-    id: PickId,
-    /// The web dialog's answer.
-    #[cfg(target_arch = "wasm32")]
-    answer: std::sync::mpsc::Receiver<Option<FileDialogAnswer>>,
+    pick: PendingPick,
     then: Then,
 }
 
@@ -164,7 +169,7 @@ impl PhotocraftApp {
     fn start_pick(&mut self, request: PickRequest, then: Then) -> Result<Pending, String> {
         // PLAN: hub-w1's `Framework` has no accessor for the host's `Files`; `Framework::files(&self) -> &dyn Files` (the host's) is assumed.
         let id = self.framework.files().pick(request);
-        Ok(Pending { id, then })
+        Ok(Pending { pick: PendingPick::Native(id), then })
     }
 
     /// Shows the web dialog of [`Services::file_dialog`](crate::Services::file_dialog) for
@@ -175,25 +180,42 @@ impl PhotocraftApp {
         let show = self.services.file_dialog.as_mut().ok_or(CANCELLED)?;
         let (tx, answer) = std::sync::mpsc::channel();
         show(web_request(&request), None, FileDialogReply { tx, ctx });
-        Ok(Pending { answer, then })
+        Ok(Pending { pick: PendingPick::Channel(answer), then })
+    }
+
+    fn ask_account_dialog(
+        &mut self,
+        request: AccountDialogRequest,
+        kind: &str,
+        then: impl FnOnce(&mut Self, Picked) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
+        if self.file_dialog.is_some() {
+            return Err("a file dialog is already open".into());
+        }
+        let ctx = self.ctx().clone();
+        let show = self.services.account_dialog.as_mut().ok_or(CANCELLED)?;
+        let (tx, answer) = std::sync::mpsc::channel();
+        show(request, FileDialogReply { tx, ctx });
+        let then = Box::new(move |app: &mut Self, picked| match picked {
+            Picked::Cancelled => Err(CANCELLED.into()),
+            Picked::Unavailable(reason) => Err(reason),
+            picked => then(app, picked),
+        });
+        self.file_dialog = Some(Pending { pick: PendingPick::Channel(answer), then });
+        Ok(json!({ "fileDialog": kind }))
     }
 
     /// The answer of the pick in progress, once it has come.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn take_picked(&mut self) -> Option<Picked> {
-        let id = self.file_dialog.as_ref()?.id;
-        self.framework.files().take_answer(id)
-    }
-
-    /// The answer of the web dialog in progress, once it has come.
-    #[cfg(target_arch = "wasm32")]
     fn take_picked(&mut self) -> Option<Picked> {
         use std::sync::mpsc::TryRecvError;
-        match self.file_dialog.as_ref()?.answer.try_recv() {
-            Err(TryRecvError::Empty) => None,
-            Ok(answer) => Some(web_picked(answer)),
-            // The reply was dropped unanswered: the dialog couldn't be shown.
-            Err(TryRecvError::Disconnected) => Some(Picked::Cancelled),
+        match &self.file_dialog.as_ref()?.pick {
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingPick::Native(id) => self.framework.files().take_answer(*id),
+            PendingPick::Channel(answer) => match answer.try_recv() {
+                Err(TryRecvError::Empty) => None,
+                Ok(answer) => Some(dialog_picked(answer)),
+                Err(TryRecvError::Disconnected) => Some(Picked::Cancelled),
+            },
         }
     }
 
@@ -232,6 +254,23 @@ impl PhotocraftApp {
         then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static,
     ) -> Result<Value, String> {
         self.pick_save_in(suggested, false, SaveCopyFormats::for_document(mode, depth), then)
+    }
+
+    /// Ask the parent desktop for the destination of an editable account project.
+    /// Storage decides whether the file can be created or replaced.
+    pub(crate) fn pick_project_save(
+        &mut self,
+        suggested: &str,
+        then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
+        if self.services.account_dialog.is_none() {
+            return self.pick_save(suggested, then);
+        }
+        let request = AccountDialogRequest::Save { suggested: suggested.to_owned() };
+        self.ask_account_dialog(request, "save", move |app, picked| {
+            let path = path_strings(&picked).into_iter().next().ok_or(UNEXPECTED)?;
+            then(app, path)
+        })
     }
 
     /// [`Self::pick_save`] for the export flows (Export As, Quick Export, Save for Web, ...): starts in
@@ -350,6 +389,9 @@ impl PhotocraftApp {
     /// File › Open: opens every chosen file in the order the dialog returns them, reporting each
     /// failure (see [`Self::open_paths_in_order`]).
     pub fn open_dialog_file(&mut self) -> Result<Value, String> {
+        if self.services.account_dialog.is_some() {
+            return self.open_account_project(None);
+        }
         let request = self.open_many_request();
         self.ask_file(request, |app, picked| {
             match picked {
@@ -362,6 +404,18 @@ impl PhotocraftApp {
             }
             Ok(Value::Null)
         })
+    }
+
+    pub(crate) fn open_account_project(&mut self, path: Option<&str>) -> Result<Value, String> {
+        let request = AccountDialogRequest::Open { path: path.map(str::to_owned) };
+        self.ask_account_dialog(request, "open", |_, _| Ok(Value::Null))
+    }
+
+    pub(crate) fn create_project(&mut self, settings: Value) -> Result<Value, String> {
+        if self.services.account_dialog.is_none() {
+            return self.run("file.new", settings);
+        }
+        self.ask_account_dialog(AccountDialogRequest::New { settings }, "new", |_, _| Ok(Value::Null))
     }
 
     /// File › Open as Smart Object…: the File › Open dialog (same filters, several files); each
@@ -505,9 +559,8 @@ fn web_request(request: &PickRequest) -> FileDialogRequest {
     }
 }
 
-/// The answer of a web dialog as the host's [`Picked`].
-#[cfg(target_arch = "wasm32")]
-fn web_picked(answer: Option<FileDialogAnswer>) -> Picked {
+/// Convert a browser or account dialog answer to the host's [`Picked`].
+fn dialog_picked(answer: Option<FileDialogAnswer>) -> Picked {
     match answer {
         None => Picked::Cancelled,
         Some(FileDialogAnswer::Paths(paths)) => Picked::Paths(paths.into_iter().map(PathBuf::from).collect()),

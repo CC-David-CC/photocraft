@@ -377,6 +377,9 @@ pub struct UiState {
     /// One `Arc` across frames: the dock keys what it derives on the workspace's revision.
     #[serde(default = "default_docking")]
     pub docking: std::sync::Arc<craft::behavior::dock::Workspace<String>>,
+    /// Show the regular workspace temporarily in a narrow window.
+    #[serde(skip)]
+    pub compact_panels_open: bool,
     /// The panel open in the flyout of a column collapsed to icons (`Layout::opens_in_flyout`); the dock area shows it.
     /// Not saved: a flyout is closed at launch.
     #[serde(skip)]
@@ -533,6 +536,7 @@ impl Default for UiState {
             theme: crate::theme::AppTheme::default(),
             palette: Default::default(),
             docking: default_docking(),
+            compact_panels_open: false,
             flyout: None,
             color_panel: Default::default(),
             color_panel_synced: None,

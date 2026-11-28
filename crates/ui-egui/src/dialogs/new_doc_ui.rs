@@ -122,11 +122,13 @@ fn store_preset_events(app: &mut PhotocraftApp) {
 /// Creates the document from what Create answered. Only a created document updates the last created settings, the
 /// recent list and the pixel aspect ratio, so a failed Create changes none of them.
 fn create(app: &mut PhotocraftApp, options: &DocumentOptions) {
-    if let Err(error) = app.run("file.new", create_params(options)) {
+    if let Err(error) = app.create_project(create_params(options)) {
         app.ui.status = error;
         return;
     }
-    if let Some(i) = app.session.active_index() {
+    if app.services.account_dialog.is_none()
+        && let Some(i) = app.session.active_index()
+    {
         app.ui.views[i].place(craft::ui::canvas::ViewCommands::FitOnScreen);
     }
     // The new document gets the picked ratio, Square Pixels included, whatever View › Pixel Aspect Ratio held before

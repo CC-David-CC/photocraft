@@ -515,6 +515,12 @@ pub type TabletPollFn = Box<dyn FnMut(bool)>;
 /// I/O dependencies.
 #[derive(Default)]
 pub struct Services {
+    /// Hand off encoded account project bytes and wait for a durable result.
+    pub account_save: Option<crate::AccountSaveFn>,
+    /// Ask the host to open a WebOS project or choose its save destination.
+    pub account_dialog: Option<crate::AccountDialogFn>,
+    /// Ask the owning Desktop to close the embedded editor window.
+    pub account_window_close: Option<Box<dyn Fn() -> Result<(), String>>>,
     /// Explicit interactive SVG smart-object editing; unavailable in browser and automation.
     pub open_external_svg: Option<OpenExternalSvgFn>,
     /// A capture source for the screen picker; `None` uses the platform capture (`ScreenPick::tick`).

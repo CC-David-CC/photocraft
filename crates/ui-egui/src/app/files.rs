@@ -87,6 +87,9 @@ impl PhotocraftApp {
         if let Some(r) = preset_files_ui::open(self, name, bytes) {
             return r.map(|()| Vec::new());
         }
+        if self.services.account_save.is_some() && (!self.session.documents().is_empty() || self.account_import_pending()) {
+            return Err("Open imported files in a separate PhotoCraft account window".into());
+        }
         // Decoded on a worker: a tab with progress appears now, the document when it's ready
         // (warnings are shown then).
         if self.background_jobs {
@@ -219,6 +222,7 @@ impl PhotocraftApp {
     /// (a flat file): confirming the document's own file is recorded as a `file.save` step,
     /// which writes whichever file the action is played on, not as a Save As to a fixed path.
     pub(crate) fn save_dialog_flow(&mut self, path: Option<String>, choices: FormatChoices, plain_save: bool) -> Result<Value, String> {
+        self.check_account_save_composition()?;
         if self.smart_svg.modal_open() {
             return Err("Answer Edit SVG Contents before starting a save".into());
         }
@@ -253,6 +257,10 @@ impl PhotocraftApp {
                 || (flat && photocraft_formats::from_extension(&e).is_some_and(|f| f.capabilities().write == photocraft_formats::Availability::Available))
         });
         let suggested = match &st.path {
+            path if self.services.account_save.is_some() => {
+                let source = path.as_deref().unwrap_or(&st.doc.name);
+                std::path::Path::new(source).with_extension(photocraft_format::EXTENSION).to_string_lossy().into_owned()
+            }
             Some(p) if transparent_jpeg => std::path::Path::new(p).with_extension("png").to_string_lossy().into_owned(),
             Some(p) if writable => p.clone(),
             p => {
@@ -266,7 +274,7 @@ impl PhotocraftApp {
             }
         };
         let doc = st.doc.id;
-        self.pick_save(&suggested, move |app, path| {
+        self.pick_project_save(&suggested, move |app, path| {
             app.with_document(doc, |app| {
                 let own = app.session.active().and_then(|st| st.path.clone());
                 // Confirming the document's own file: ask first if another app changed it (#6596).
@@ -577,6 +585,7 @@ impl PhotocraftApp {
         let settings = choices.apply(ExportSettings { tiff_layers: tiff_layers.unwrap_or(ExportSettings::default().tiff_layers), ..self.save_settings() });
         match self.write_document(path.clone(), &settings, copy)? {
             Some((path, warnings)) => Ok(serde_json::json!({"path": path, "warnings": warnings})),
+            None if self.account_save.request().is_some() => Ok(json!({"path": path, "warnings": [], "pending": true})),
             None => Ok(serde_json::json!({"path": path, "warnings": [], "pending": true, "job": self.jobs.last_started.map(|j| j.0)})),
         }
     }
@@ -587,22 +596,45 @@ impl PhotocraftApp {
     /// `None` when the save went to a background job (#2017), which finishes it in
     /// [`jobs_ui::tick`].
     pub(crate) fn write_document(&mut self, path: String, settings: &ExportSettings, copy: bool) -> Result<Option<(String, Vec<String>)>, String> {
+        let account_write = self.services.account_save.is_some() && !copy;
+        if account_write {
+            self.check_account_save_composition()?;
+            if self.account_save.request().is_some() {
+                return Err("An account save is awaiting a result".into());
+            }
+            super::account_save::validate_path(&path)?;
+        }
         if self.background_jobs
+            && !account_write
             && let Some(save) = self.services.save_file.clone()
         {
             // `start_save` checks the memory itself: other callers reach it directly.
             return jobs_ui::start_save(self, path, settings.clone(), copy, save, false);
         }
         let st = self.session.active().ok_or("no document")?;
+        if account_write && self.account_save.document.is_some_and(|id| id != st.doc.id) {
+            return Err("Save changes to the smart object first, then save the account project.".into());
+        }
         ensure_memory_to_save(&st.doc, &path)?;
         let (doc, written, previous) = (st.doc.id, st.revision, st.saved_revision);
         let export = self.services.export.as_ref().ok_or("no exporter configured")?;
         let (bytes, warnings) = export(&st.doc, &path, settings)?;
+        if account_write {
+            self.submit_account_save(path, bytes, warnings)?;
+            return Ok(None);
+        }
         let write = self.services.write.as_mut().ok_or("no writer configured")?;
         write(&path, &bytes)?;
         let revision = saved_revision_after_write(!self.services.write_unconfirmed, written, previous);
         self.saved(doc, revision, &path, &warnings, copy);
         Ok(Some((path, warnings)))
+    }
+
+    fn check_account_save_composition(&self) -> Result<(), String> {
+        if self.services.account_save.is_some() && self.account_type_composing() {
+            return Err(tl!("Finish or cancel the text composition before saving.").into());
+        }
+        Ok(())
     }
 
     /// After `saver` was written to `path`, any other open document bound to that file no longer
@@ -801,7 +833,7 @@ impl PhotocraftApp {
 
     /// A save is running in the background.
     pub(crate) fn saving(&self) -> bool {
-        !self.jobs.saves.is_empty()
+        !self.jobs.saves.is_empty() || self.account_save.request().is_some()
     }
 
     /// Save through the control session's capability-scoped writer. No file
