@@ -128,3 +128,48 @@ fn document_replacement_cannot_reuse_the_previous_documents_reset() {
     ime(&mut app, preedit("が"));
     assert!(layer_text(&app).contains("が"));
 }
+
+#[test]
+fn account_recovery_preserves_the_previous_snapshot_during_a_live_type_edit() {
+    let mut app = app();
+    app.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let before = app.account_project_state().unwrap();
+    let snapshot = app.capture_account_recovery(before.document, before.recovery_revision).unwrap();
+    ime(&mut app, preedit("に"));
+    assert!(app.account_type_composing());
+    let composing = app.account_project_state().unwrap();
+    assert!(app.capture_account_recovery(composing.document, composing.recovery_revision).is_err());
+    assert!(app.account_type_composing());
+    assert_eq!(layer_text(&app), "abcに");
+    assert_eq!(app.session.active().unwrap().revision, composing.revision);
+
+    let mut restored =
+        PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+    restored.start_account_recovery(None, &snapshot).unwrap();
+    assert_eq!(layer_text(&restored), "abc");
+}
+
+#[test]
+fn account_save_leaves_active_text_composition_in_the_editor() {
+    let mut app = app();
+    app.services.account_save = Some(Box::new(|_, _| panic!("active composition must not be written")));
+    ime(&mut app, preedit("に"));
+    assert!(app.account_type_composing());
+    let identity = |app: &PhotocraftApp| {
+        let tab = app.session.active().unwrap();
+        (tab.doc.name.clone(), tab.path.clone(), tab.revision, tab.saved_revision)
+    };
+    let before = identity(&app);
+    let path = "Pictures/Layered.pcraft";
+    let ctx = app.ctx().clone();
+    for (command, params) in [("file.saveAs", json!({})), ("file.save", json!({"path":path}))] {
+        let error = crate::menus::invoke(&mut app, &ctx, command, params).unwrap_err();
+        assert!(error.contains("text composition"));
+    }
+    let settings = app.save_settings();
+    assert!(app.write_document(path.into(), &settings, false).unwrap_err().contains("text composition"));
+    assert_eq!(identity(&app), before);
+    assert!(!app.file_dialog_open());
+    assert!(app.account_type_composing());
+    assert_eq!(layer_text(&app), "abcに");
+}

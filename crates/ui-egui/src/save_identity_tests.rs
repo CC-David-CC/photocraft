@@ -119,6 +119,13 @@ fn account_linked_asset_can_be_replaced_with_embedded_contents() {
     assert_eq!(portable.placement_json(), placement);
 }
 
+fn answer_unsaved(app: &mut PhotocraftApp, ctx: &egui::Context, choice: &str) {
+    crate::discard_ui::take(app, ctx);
+    let dialog = crate::discard_ui::host_id(app).expect("unsaved-changes question");
+    app.framework.dialogs.set_json_field(ctx, dialog, "choice", json!(choice)).unwrap();
+    crate::dialogs::confirm(app, ctx, dialog).unwrap();
+}
+
 #[test]
 fn account_state_keeps_dirty_smart_object_work_bound_to_the_project() {
     let mut fixture = app();
@@ -136,7 +143,7 @@ fn account_state_keeps_dirty_smart_object_work_bound_to_the_project() {
         },
     );
     let project = "Pictures/Project.pcraft";
-    let context = egui::Context::default();
+    let context = editor.ctx().clone();
     let (root, revision) = editor.start_account_document(Some((project, &bytes)), None).unwrap();
     editor.run("layer.smartObjects.editContents", json!({"layer":smart_layer.0})).unwrap();
     editor.run("layer.new.layer", json!({"name":"Nested edit"})).unwrap();
@@ -151,7 +158,7 @@ fn account_state_keeps_dirty_smart_object_work_bound_to_the_project() {
     editor.run("layer.new.layer", json!({"name":"Second nested edit"})).unwrap();
     assert!(editor.capture_account_recovery(root, state.recovery_revision).is_err());
     let text_layer = editor.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
-    crate::type_tool::edit_active(&mut editor, &ctx).unwrap();
+    crate::type_tool::edit_active(&mut editor, &context).unwrap();
     let group = editor.ui.text_edit.as_ref().unwrap().session.clone();
     editor.run("type.edit", json!({"layer":text_layer,"text":"Pending","coalesce":group})).unwrap();
     let state = editor.account_project_state().unwrap();
@@ -195,10 +202,10 @@ fn account_state_keeps_dirty_smart_object_work_bound_to_the_project() {
     editor.run("layer.smartObjects.editContents", json!({"layer":smart_layer.0})).unwrap();
     editor.run("layer.new.layer", json!({"name":"Discard this edit"})).unwrap();
     menus::invoke(&mut editor, &context, "file.close", json!({})).unwrap();
-    crate::discard_ui::answer_choice(&mut editor, &context, "cancel", false).unwrap();
+    answer_unsaved(&mut editor, &context, "cancel");
     assert_eq!(editor.session.documents().len(), 2);
     menus::invoke(&mut editor, &context, "file.close", json!({})).unwrap();
-    crate::discard_ui::answer_choice(&mut editor, &context, "dontSave", false).unwrap();
+    answer_unsaved(&mut editor, &context, "dontSave");
     assert_eq!(editor.session.documents().len(), 1);
     let after = editor.account_project_state().unwrap();
     assert_eq!(after.revision, state.revision);
@@ -278,57 +285,12 @@ fn account_recovery_round_trips_layers_as_unsaved_without_changing_the_live_edit
 }
 
 #[test]
-fn account_recovery_preserves_the_previous_snapshot_during_a_live_type_edit() {
-    let mut source = app();
-    source.services.account_save = Some(Box::new(|_, _| Ok(())));
-    let state = source.session.active().unwrap();
-    let (document, revision) = (state.doc.id, state.revision);
-    source.ui.text_edit = Some(crate::state::TextEdit {
-        layer: state.active_layer.unwrap().0,
-        document: Some(document.0),
-        caret: 0,
-        anchor: 0,
-        session: "pending-type".into(),
-        created: false,
-        mask: false,
-        dragging: false,
-        resize: None,
-        preedit: Some((0, 1)),
-    });
-    let recovery_revision = source.account_project_state().unwrap().recovery_revision;
-    assert!(source.capture_account_recovery(document, recovery_revision).is_err());
-    assert_eq!(source.ui.text_edit.as_ref().unwrap().preedit, Some((0, 1)));
-    assert_eq!(source.session.active().unwrap().revision, revision);
-}
-
-#[test]
-fn account_save_leaves_active_text_composition_in_the_editor() {
-    let mut source = app();
-    source.services.account_save = Some(Box::new(|_, _| panic!("active composition must not be written")));
-    source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap();
-    crate::type_tool::edit_active(&mut source).unwrap();
-    source.ui.text_edit.as_mut().unwrap().preedit = Some((0, 1));
-    let path = "Pictures/Layered.pcraft";
-    let context = egui::Context::default();
-    let before = identity(&source);
-    for (command, params) in [("file.saveAs", json!({})), ("file.save", json!({"path":path}))] {
-        let error = menus::invoke(&mut source, &context, command, params).unwrap_err();
-        assert!(error.contains("text composition"));
-    }
-    let settings = source.save_settings();
-    let error = source.write_document(path.into(), &settings, false).unwrap_err();
-    assert!(error.contains("text composition"));
-    assert_eq!(identity(&source), before);
-    assert!(!source.file_dialog_open());
-    assert_eq!(source.ui.text_edit.as_ref().unwrap().preedit, Some((0, 1)));
-}
-
-#[test]
 fn account_recovery_restores_pending_type_and_its_native_cancel_baseline() {
     let mut source = app();
     source.services.account_save = Some(Box::new(|_, _| Ok(())));
     let layer = source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
-    crate::type_tool::edit_active(&mut source).unwrap();
+    let ctx = source.ctx().clone();
+    crate::type_tool::edit_active(&mut source, &ctx).unwrap();
     let key = source.ui.text_edit.as_ref().unwrap().session.clone();
     source.run("type.edit", json!({"layer":layer,"text":"Pending","coalesce":key})).unwrap();
     let state = source.account_project_state().unwrap();
@@ -368,7 +330,8 @@ fn account_autosave_captures_only_the_exact_named_edit_without_a_dialog_or_actio
     assert!(!source.begin_account_autosave(state.document, state.revision, path).unwrap(), "an untitled document needs an explicit Save");
     source.session.active_mut().unwrap().path = Some(path.into());
     let layer = source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
-    crate::type_tool::edit_active(&mut source).unwrap();
+    let ctx = source.ctx().clone();
+    crate::type_tool::edit_active(&mut source, &ctx).unwrap();
     let key = source.ui.text_edit.as_ref().unwrap().session.clone();
     source.run("type.edit", json!({"layer":layer,"text":"Pending","coalesce":key})).unwrap();
     let typing = source.account_project_state().unwrap();
@@ -420,7 +383,8 @@ fn account_session_save_requires_review_and_can_commit_an_ordinary_type_edit() {
         Ok(())
     }));
     let layer = source.run("type.create", json!({"text":"Before","x":1,"y":2})).unwrap()["layer"].as_u64().unwrap();
-    crate::type_tool::edit_active(&mut source).unwrap();
+    let ctx = source.ctx().clone();
+    crate::type_tool::edit_active(&mut source, &ctx).unwrap();
     let key = source.ui.text_edit.as_ref().unwrap().session.clone();
     source.run("type.edit", json!({"layer":layer,"text":"Reviewed","coalesce":key})).unwrap();
     let current = source.account_project_state().unwrap();
