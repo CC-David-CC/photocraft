@@ -60,7 +60,13 @@ fn reveal(app: &mut PhotocraftApp, path: &std::path::Path) {
     let _ = (app, path);
 }
 
-/// The links of the Home rail: Home, which leaves Home for the open documents, then Learn and the community pages.
+/// The browser keeps document navigation within the hosted desktop.
+#[cfg(target_arch = "wasm32")]
+fn links() -> [StartLink; 1] {
+    [StartLink::command(tl!("Home"), Some(IconId::new("home")), "window.home")]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn links() -> [StartLink; 5] {
     [
         StartLink::command(tl!("Home"), Some(IconId::new("home")), "window.home"),

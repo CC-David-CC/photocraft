@@ -1,0 +1,5 @@
+# Family | Style | File | Scripts | License | License file
+Inter | Regular | fonts/Inter-Regular.ttf | Latn | OFL-1.1 | fonts/OFL-Inter.txt
+Inter | Medium | fonts/Inter-Medium.ttf | Latn | OFL-1.1 | fonts/OFL-Inter.txt
+Inter | SemiBold | fonts/Inter-SemiBold.ttf | Latn | OFL-1.1 | fonts/OFL-Inter.txt
+JetBrains Mono | Regular | fonts/JetBrainsMono-Regular.ttf | Latn | OFL-1.1 | fonts/OFL-JetBrainsMono.txt

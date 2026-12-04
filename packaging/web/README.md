@@ -11,7 +11,7 @@ static site in `photocraft-web-<version>/`:
 | `app/parts.txt` | The parts, in order |
 | `app/photocraft-web.js` | The app's wasm-bindgen glue (generated, ES module) |
 | `_headers`, `.htaccess` | Sample header rules for Netlify/Cloudflare Pages and Apache |
-| `fonts/` (optional) | Fonts loaded on demand, listed in `fonts/manifest.txt` (see [Fonts](#fonts)) |
+| `fonts/` | Fonts loaded on demand, listed in `fonts/manifest.txt` (see [Fonts](#fonts)) |
 
 There is no server-side code. Upload the folder's contents anywhere that serves static files.
 
@@ -183,7 +183,7 @@ it is picked or a document's text needs it, so starting the app costs one small 
 A craft-fonts checkout is already laid out this way, and so is any folder with a
 `fonts/manifest.txt` and the files it lists: `PHOTOCRAFT_WEB_FONTS_DIR=<that folder>
 packaging/web/package.sh` copies the manifest, the fonts and their licences into the zip, keeping
-their paths. Without `fonts/manifest.txt` (a 404) nothing changes.
+their paths. By default the package serves `assets/fonts/manifest.txt`, its Inter and JetBrains Mono faces, and their SIL Open Font License notices.
 
 Serving: let `fonts/manifest.txt` revalidate (`Cache-Control: no-cache`) so edits show up; cache
 the font files for long only if their names change with their contents. Serve `.ttf` as `font/ttf`

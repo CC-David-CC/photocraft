@@ -6,17 +6,25 @@ use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub const DISCORD: &str = "https://discord.gg/artcraft";
+#[cfg(not(target_arch = "wasm32"))]
 pub const ARTCRAFT_WEBSITE: &str = "https://getartcraft.com";
+#[cfg(not(target_arch = "wasm32"))]
 pub const APP_PAGE: &str = "https://getartcraft.com/apps/photocraft";
+#[cfg(not(target_arch = "wasm32"))]
 pub const TUTORIALS: &str = "https://getartcraft.com/tutorials";
+#[cfg(not(target_arch = "wasm32"))]
 pub const GITHUB: &str = "https://github.com/storytold/photocraft";
+#[cfg(not(target_arch = "wasm32"))]
 pub const ISSUES: &str = "https://github.com/storytold/photocraft/issues";
 
 /// Help-menu link commands: (id, url). Labels live in `menus::UI_COMMANDS`.
+#[cfg(not(target_arch = "wasm32"))]
 pub const COMMANDS: &[(&str, &str)] =
     &[("help.discord", DISCORD), ("help.website", APP_PAGE), ("help.artcraftWebsite", ARTCRAFT_WEBSITE), ("help.github", GITHUB), ("help.reportIssue", ISSUES)];
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn url_for(id: &str) -> Option<&'static str> {
     static URLS: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
     URLS.get_or_init(|| {
@@ -28,6 +36,11 @@ pub fn url_for(id: &str) -> Option<&'static str> {
     })
     .get(id)
     .copied()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn url_for(_id: &str) -> Option<&'static str> {
+    None
 }
 
 /// Open `url` in the system browser (a new tab on the web) and note it in the status bar. Prefers
@@ -42,7 +55,7 @@ pub fn open(app: &mut PhotocraftApp, ctx: &egui::Context, url: &str) -> Value {
     json!({"url": url})
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
