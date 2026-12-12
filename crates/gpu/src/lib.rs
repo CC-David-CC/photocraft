@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! GPU compositor (architecture §7.2, milestone M5).
 //!
 //! Renders a [`Document`] with wgpu, producing the same straight-alpha composite as the CPU
