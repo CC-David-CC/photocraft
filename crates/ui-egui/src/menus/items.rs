@@ -344,7 +344,8 @@ pub fn base_rows(app: &PhotocraftApp) -> Vec<Row> {
         let before = rows.iter().position(|i| i.command.id == "help.systemInfo" || i.command.id == "help.about").unwrap_or(rows.len());
         rows.insert(before, update);
     }
-    // Help: the link items and update check, a separator, then System Info and About.
+    // Desktop link and update commands precede the information dialogs.
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(at) = rows.iter().position(|i| i.command.id == "help.systemInfo" || i.command.id == "help.about") {
         rows.insert(at, Row::separator(&["Help"]));
     }

@@ -3,7 +3,10 @@
 //! contributors/contributors.json; nothing is read at run time. The framework's `AboutDialog` draws them.
 
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLink, AboutTab, Contributor as CreditedPerson, Credits, HostedAbout, HostedReport, ModelCredit};
+use craft::ui::patterns::form_dialogs::{AboutInfo, AboutTab, Contributor as CreditedPerson, Credits, HostedAbout, HostedReport, ModelCredit};
+
+#[cfg(not(target_arch = "wasm32"))]
+use craft::ui::patterns::form_dialogs::AboutLink;
 
 use crate::PhotocraftApp;
 
@@ -84,20 +87,22 @@ pub fn about_info(_app: &PhotocraftApp) -> AboutInfo {
 
 fn about_info_for(identity: crate::os_window::LaunchIdentity, version: String, commit: Option<&str>) -> AboutInfo {
     let nightly = identity == crate::os_window::LaunchIdentity::NightlyV1;
-    let mut links = vec![
-        AboutLink::new(tl!("PhotoCraft website"), crate::links::APP_PAGE),
-        AboutLink::new(tl!("GitHub"), crate::links::GITHUB),
-        AboutLink::new(tl!("ArtCraft"), crate::links::ARTCRAFT_WEBSITE),
-    ];
-    if nightly {
-        // Opens only after a user click. No diagnostics, paths or documents are sent automatically.
-        links.push(AboutLink::new(tl!("Report a problem"), crate::links::ISSUES));
-    }
     let version = if nightly { nightly_about_version(&version, commit) } else { version };
-    AboutInfo::new(crate::os_window::name_for(identity), tl!("PhotoCraft — an open-source, native image editor written in Rust."), version)
-        .community(AboutLink::new(tl!("Join us on Discord"), crate::links::DISCORD))
-        .links(links)
-        .built_with("egui · wgpu · photocraft-engine")
+    let info = AboutInfo::new(crate::os_window::name_for(identity), tl!("PhotoCraft — an open-source, native image editor written in Rust."), version);
+    #[cfg(not(target_arch = "wasm32"))]
+    let info = {
+        let mut links = vec![
+            AboutLink::new(tl!("PhotoCraft website"), crate::links::APP_PAGE),
+            AboutLink::new(tl!("GitHub"), crate::links::GITHUB),
+            AboutLink::new(tl!("ArtCraft"), crate::links::ARTCRAFT_WEBSITE),
+        ];
+        if nightly {
+            // Opens only after a user click. No diagnostics, paths or documents are sent automatically.
+            links.push(AboutLink::new(tl!("Report a problem"), crate::links::ISSUES));
+        }
+        info.community(AboutLink::new(tl!("Join us on Discord"), crate::links::DISCORD)).links(links)
+    };
+    info.built_with("egui · wgpu · photocraft-engine")
 }
 
 fn nightly_about_version(version: &str, commit: Option<&str>) -> String {

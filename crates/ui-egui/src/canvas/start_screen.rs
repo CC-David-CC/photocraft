@@ -76,6 +76,18 @@ fn reveal(app: &mut PhotocraftApp, path: &std::path::Path) {
     let _ = (app, path);
 }
 
+/// The browser keeps document navigation within the hosted desktop.
+#[cfg(target_arch = "wasm32")]
+fn links() -> [StartLink; 1] {
+    [StartLink::command(tl!("Home"), Some(IconId::new("home")), "window.home").selected(true)]
+}
+
+#[cfg(target_arch = "wasm32")]
+fn footer_links() -> [StartLink; 0] {
+    []
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// The navigation of the Home rail: Home (the page shown, so selected), which leaves Home for the open documents, then
 /// Learn.
 fn links() -> [StartLink; 2] {
@@ -86,6 +98,7 @@ fn links() -> [StartLink; 2] {
 }
 
 /// The community pages, at the bottom of the Home rail.
+#[cfg(not(target_arch = "wasm32"))]
 fn footer_links() -> [StartLink; 3] {
     [
         StartLink::url(tl!("Website"), Some(IconId::new("link")), crate::links::APP_PAGE),

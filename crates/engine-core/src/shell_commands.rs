@@ -82,11 +82,17 @@ pub const SHELL_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     ("window.nextDocument", "Next Document", &[], Some("Ctrl+Tab")),
     ("window.previousDocument", "Previous Document", &[], Some("Ctrl+Shift+Tab")),
     ("edit.search", "Search…", &["Edit"], Some("Cmd+F")),
+    #[cfg(not(target_arch = "wasm32"))]
     ("help.discord", "Join the ArtCraft Discord…", &["Help"], None),
+    #[cfg(not(target_arch = "wasm32"))]
     ("help.website", "PhotoCraft Website", &["Help"], None),
+    #[cfg(not(target_arch = "wasm32"))]
     ("help.artcraftWebsite", "ArtCraft Website", &["Help"], None),
+    #[cfg(not(target_arch = "wasm32"))]
     ("help.github", "PhotoCraft on GitHub", &["Help"], None),
+    #[cfg(not(target_arch = "wasm32"))]
     ("help.reportIssue", "Report an Issue…", &["Help"], None),
+    #[cfg(not(target_arch = "wasm32"))]
     ("help.checkForUpdates", "Check for Updates…", &["Help"], None),
     ("help.systemInfo", "System Info…", &["Help"], None),
     ("help.about", "About PhotoCraft", &["Help"], None),
