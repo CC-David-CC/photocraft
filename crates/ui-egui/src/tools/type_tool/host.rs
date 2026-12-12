@@ -161,7 +161,17 @@ impl TextEditorHost for LayerHost<'_> {
         crate::type_transform::finish(self.app);
         // The engine inserts the whole text, its line breaks as `\n`; the caret goes after it.
         let end = range.start + insertion_style::stored_chars(text);
-        insertion_style::replace(self.app, range.start, range.end, text, kind).then(|| TextReplacement::new(range.start..end, TextSelection::caret_at(end)))
+        let replaced = insertion_style::replace(self.app, range.start, range.end, text, kind);
+        if replaced && self.app.services.account_save.is_some() {
+            match kind {
+                EditKind::Composing => {
+                    self.app.account_save.composing_type_session = self.app.ui.text_edit.as_ref().filter(|_| !text.is_empty()).map(|edit| edit.session.clone());
+                }
+                EditKind::Committed | EditKind::Typed | EditKind::Pasted => self.app.account_save.composing_type_session = None,
+                _ => {}
+            }
+        }
+        replaced.then(|| TextReplacement::new(range.start..end, TextSelection::caret_at(end)))
     }
 
     fn hit(&mut self, at: Point) -> (usize, usize) {

@@ -6,6 +6,7 @@ use super::{
     tool_memory, transform_tool, type_tool, type_transform, updates_ui, vector_ui, view_cmds,
 };
 
+pub(crate) mod account_save;
 mod clipboard;
 mod commands;
 pub(crate) use commands::{refusal_status, translated_refusal};
@@ -239,6 +240,7 @@ impl PhotocraftApp {
             close_request_active: None,
             parked_save: None,
             save_dirs: HashMap::new(),
+            account_save: Default::default(),
             disk_stamps: HashMap::new(),
             held_opens: Default::default(),
             held_memory_prompts: Default::default(),
