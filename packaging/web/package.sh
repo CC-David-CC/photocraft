@@ -62,7 +62,14 @@ for wasm in "$APP"/*_bg.wasm; do
 done
 [[ -n "$WASM" ]] || { echo "error: no .wasm in $APP" >&2; exit 1; }
 STEM="$(basename "$WASM" _bg.wasm)" # photocraft-web-<content hash>
-GLUE="$APP/$STEM.js"
+# Trunk can fingerprint the JS and WASM independently. Only pair the files
+# actually linked by this build's index, rejecting stale or ambiguous outputs.
+glue_files=("$APP"/photocraft-web-*.js)
+if [[ ${#glue_files[@]} -ne 1 ]] || ! grep -Fq "./$(basename "${glue_files[0]}")" "$APP/index.html" || ! grep -Fq "./$STEM"_bg.wasm "$APP/index.html"; then
+  echo "error: expected a single matching PhotoCraft JS module and WASM in $APP" >&2
+  exit 1
+fi
+GLUE="${glue_files[0]}"
 [[ -f "$GLUE" ]] || { echo "error: $GLUE missing" >&2; exit 1; }
 
 NAME="photocraft-web-$VERSION"

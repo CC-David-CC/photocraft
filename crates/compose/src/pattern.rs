@@ -254,7 +254,7 @@ fn in_default_gray_space(icc: Option<&Arc<Vec<u8>>>) -> bool {
 pub fn pattern_rgba(p: &Pattern, space: impl Into<PatternSpace>) -> Vec<[f32; 4]> {
     let mut px = Vec::new();
     if p.is_paintable() && pattern_rgba_rows(p, space, 0, p.height, &mut px).is_none() {
-        px = Vec::new();
+        px.clear();
     }
     px
 }

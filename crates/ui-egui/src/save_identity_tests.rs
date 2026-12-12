@@ -150,6 +150,7 @@ fn account_state_keeps_dirty_smart_object_work_bound_to_the_project() {
     // take a recovery snapshot until the user has answered that prompt.
     let hint = crate::dialogs::alerts::prompt_tagged::<crate::dialogs::alerts::AlertOnce>(&editor).expect("first edit hint");
     assert!(!editor.account_project_state().unwrap().capturable);
+    crate::dialogs::alerts::feed_restored_warning(&mut editor, &context);
     crate::dialogs::confirm(&mut editor, &context, hint).unwrap();
     editor.run("layer.new.layer", json!({"name":"Nested edit"})).unwrap();
     let state = editor.account_project_state().unwrap();

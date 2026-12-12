@@ -987,11 +987,6 @@ fn ui_fonts(ctx: &egui::Context, ui_language: &str) -> UiFonts<'static> {
         .craft_faces(&crate::cjk_fonts::craft_faces())
         .ui_language(ui_language)
         .emoji(emoji);
-    // Japanese UI text uses the Gothic interface face. Keep manifest order
-    // for shared Han when neither the UI nor the OS asks for Japanese.
-    if ui_language.split(['-', '_']).next().is_some_and(|code| code.eq_ignore_ascii_case("ja")) {
-        fonts = fonts.prefer("Jpan", photocraft_text::craft_fonts::UI_JAPANESE_FAMILY);
-    }
     if let Some(locale) = crate::cjk_fonts::os_locale() {
         fonts = fonts.os_locale(locale);
     }
