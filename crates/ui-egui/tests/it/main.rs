@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! The crate's integration tests, linked into one test binary.
 
 #[path = "../../src/paint_test_support.rs"]

@@ -510,7 +510,8 @@ fn content_aware_move_step_names_are_translated_in_the_rows_only() {
     assert_eq!(english.len(), french.len());
     let state_text = |rows: &[(bool, String, Option<craft::behavior::IconId>)]| rows.iter().filter(|r| !r.0).map(|r| r.1.clone()).collect::<Vec<_>>();
     assert!(
-        state_text(&english).iter().any(|entry| entry == "Content-Aware Move Tool") && state_text(&english).iter().any(|entry| entry == "Content-Aware Move Selection")
+        state_text(&english).iter().any(|entry| entry == "Content-Aware Move Tool")
+            && state_text(&english).iter().any(|entry| entry == "Content-Aware Move Selection")
     );
     assert!(state_text(&french).iter().any(|entry| entry == "Outil Déplacement basé sur le contenu"), "{french:?}");
     assert!(state_text(&french).iter().any(|entry| entry == "Sélection déplacée selon le contenu"), "{french:?}");
