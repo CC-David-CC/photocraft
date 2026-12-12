@@ -862,7 +862,7 @@ fn overlay_pattern(fx: &mut Effect, p: &Value) {
     overlay_common(common, p);
     if let Some(x) = p.get("pattern").and_then(Value::as_str) {
         *name = x.to_string();
-        *id = String::new();
+        id.clear();
     }
     if let Some(x) = f_of(p, "scale") {
         *scale = (x / 100.0).clamp(PATTERN_SCALE_RANGE.0, PATTERN_SCALE_RANGE.1);
