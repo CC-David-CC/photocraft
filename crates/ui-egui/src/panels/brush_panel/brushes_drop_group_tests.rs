@@ -95,7 +95,7 @@ fn a_tile_dropped_on_a_grid_group_header_goes_first_in_that_group() {
         let before = moves(&h);
         let said = drag(&mut h, a3, beta, mods);
         assert_eq!(group(&h, "Beta").first().map(String::as_str), Some("A3"), "{how}: A3 leads Beta");
-        assert!(!group(&h, "Alpha").contains(&"A3".to_string()), "{how}: A3 left Alpha");
+        assert!(!group(&h, "Alpha").iter().any(|entry| entry == "A3"), "{how}: A3 left Alpha");
         assert_eq!(h.state().session.tools.presets.len(), 5, "{how}: a move, not a copy");
         assert_eq!(moves(&h), before + 1, "{how}: one move");
         assert!(said.contains("A3") && said.contains("Beta"), "{how}: the move is announced: {said:?}");

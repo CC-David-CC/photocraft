@@ -105,7 +105,7 @@ fn a_merged_source_lists_neither_layer_mask_nor_transparency() {
     let rows = rows(&target(), "image.calculations");
     for key in ["source1Channel", "source2Channel"] {
         for id in ["mask", "transparency"] {
-            assert!(!ids(&rows, key).contains(&id.to_string()), "{key} offers {id} for a merged source");
+            assert!(!ids(&rows, key).iter().any(|entry| entry == id), "{key} offers {id} for a merged source");
         }
     }
 }
@@ -123,8 +123,8 @@ fn the_channel_list_names_its_entries_as_the_reference_application_does() {
 fn the_channel_list_has_no_selection_entry() {
     let rows = rows(&target(), "image.calculations");
     for key in ["source1Channel", "source2Channel"] {
-        assert!(!ids(&rows, key).contains(&"selection".to_string()), "{key} offers the selection");
-        assert!(!labels(&rows, key).contains(&"Selection".to_string()), "{key} offers a Selection label");
+        assert!(!ids(&rows, key).iter().any(|entry| entry == "selection"), "{key} offers the selection");
+        assert!(!labels(&rows, key).iter().any(|entry| entry == "Selection"), "{key} offers a Selection label");
     }
 }
 

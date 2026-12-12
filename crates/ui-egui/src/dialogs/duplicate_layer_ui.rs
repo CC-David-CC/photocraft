@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(app.session.active().unwrap().doc.layer_count(), 2, "nothing is copied until OK");
         set(&mut app, dialog, "name", json!("Shadow")).unwrap();
         confirm(&mut app, &ctx, dialog).unwrap();
-        assert!(names(&app, 0).contains(&"Shadow".to_string()));
+        assert!(names(&app, 0).iter().any(|entry| entry == "Shadow"));
         assert_eq!(app.session.active().unwrap().doc.layer_count(), 3);
     }
 
@@ -295,7 +295,7 @@ mod tests {
         set(&mut app, dialog, "document", pick).unwrap();
         confirm(&mut app, &ctx, dialog).unwrap();
         assert_eq!(app.session.documents()[0].doc.layer_count(), 2);
-        assert!(names(&app, 1).contains(&"Ink".to_string()));
+        assert!(names(&app, 1).iter().any(|entry| entry == "Ink"));
     }
 
     #[test]
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(app.session.active_index(), Some(1));
         assert_eq!(app.session.documents()[1].doc.name, "Card");
         assert_eq!(app.session.documents()[0].doc.layer_count(), 2, "the source is untouched");
-        assert!(names(&app, 1).contains(&"Ink".to_string()));
+        assert!(names(&app, 1).iter().any(|entry| entry == "Ink"));
     }
 
     #[test]
@@ -361,7 +361,7 @@ mod tests {
             let docs = app.session.documents();
             let spare = docs.iter().position(|d| d.doc.name == "Spare").unwrap();
             let spare_names: Vec<_> = docs[spare].doc.walk().into_iter().map(|(_, _, l)| l.name.clone()).collect();
-            assert!(spare_names.contains(&"Ink".to_string()), "{change}: Spare receives the copy: {spare_names:?}");
+            assert!(spare_names.iter().any(|entry| entry == "Ink"), "{change}: Spare receives the copy: {spare_names:?}");
             if let Some(card) = docs.iter().position(|d| d.doc.name == "Card") {
                 assert_eq!(docs[card].doc.layer_count(), 1, "{change}: Card is untouched");
             }

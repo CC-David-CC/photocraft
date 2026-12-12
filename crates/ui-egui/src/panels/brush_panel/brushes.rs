@@ -361,7 +361,7 @@ fn announce_move(app: &PhotocraftApp, name: &str) {
         .filter(|p| parent_of(presets, &p.name).as_ref() == Some(&parent))
         .position(|p| p.name == name);
     let Some(position) = position else { return };
-    let place = folder.last().map_or_else(|| if group.is_empty() { UNGROUPED } else { group.as_str() }, String::as_str);
+    let place = folder.last().map_or(if group.is_empty() { UNGROUPED } else { group.as_str() }, String::as_str);
     let position = (position + 1).to_string();
     announce(
         app.ctx(),

@@ -79,7 +79,7 @@ fn the_effects_menu_lists_the_toggle_and_the_ten_effects_after_blending_options(
     let effects: Vec<String> = EFFECTS.iter().map(|k| format!("layer.layerStyle.{k}")).collect();
     assert_eq!(got[4..14], effects[..], "the ten effects follow Blending Options… in order");
     assert_eq!(got[14], "―");
-    assert!(got[15..].contains(&"layer.layerStyle.copyLayerStyle".to_string()), "the layer style entries stay after them");
+    assert!(got[15..].iter().any(|entry| entry == "layer.layerStyle.copyLayerStyle"), "the layer style entries stay after them");
 }
 
 /// The effects the layer has are ticked; the others are not.
@@ -102,7 +102,7 @@ fn the_fx_badge_opens_the_effects_rows_menu() {
     let (app, _, styled) = styled();
     assert_eq!(values(&menu_at(&app, &badge(styled))), values(&menu_at(&app, &effects_row(styled))));
     let row = values(&menu_at(&app, &MenuTarget::new(Some(LayerRowKey::Layer(styled)))));
-    assert!(!row.contains(&EFFECTS_TOGGLE.to_string()), "the name area keeps the layer menu");
+    assert!(!row.iter().any(|entry| entry == EFFECTS_TOGGLE), "the name area keeps the layer menu");
 }
 
 /// Disable Layer Effects turns the clicked layer's effects off in one history step, also when another layer is active;

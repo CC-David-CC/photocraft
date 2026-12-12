@@ -75,10 +75,10 @@ fn glyph_point(h: &H, name: &str) -> egui::Pos2 {
 /// selection and no history step either time.
 fn toggles_board(mut h: H, at: impl Fn(&H) -> egui::Pos2, what: &str) {
     let before = (selected(&h), steps(&h));
-    assert!(!before.0.contains(&"Board".to_string()), "{what}: {:?}", before.0);
+    assert!(!before.0.iter().any(|entry| entry == "Board"), "{what}: {:?}", before.0);
     let p = at(&h);
     click(&mut h, p, Modifiers::COMMAND);
-    assert!(selected(&h).contains(&"Board".to_string()), "{what}: Ctrl+click adds the artboard: {}", h.state().ui.status);
+    assert!(selected(&h).iter().any(|entry| entry == "Board"), "{what}: Ctrl+click adds the artboard: {}", h.state().ui.status);
     assert!(selected(&h).len() > before.0.len(), "{what}: the other selected layers stay");
     assert!(h.state().session.active().unwrap().doc.selection.is_none(), "{what}: no pixel selection");
     assert_eq!(steps(&h), before.1, "{what}: no history step");

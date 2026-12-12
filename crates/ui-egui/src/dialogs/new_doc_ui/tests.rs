@@ -21,10 +21,10 @@ fn color_profile_menu_lists_the_profiles_of_the_modes_space() {
     let of = |mode: DialogMode| lists.iter().find(|p| p.mode == mode).unwrap_or_else(|| panic!("{mode:?} has a list"));
     let rgb = of(DialogMode::Rgb);
     assert_eq!(rgb.working, app.session.color().working(photocraft_color::ColorMode::Rgb).description);
-    assert!(rgb.others.contains(&Builtin::AdobeRgbCompat.id().to_string()));
-    assert!(!rgb.others.contains(&Builtin::CoatedCmyk.id().to_string()));
+    assert!(rgb.others.iter().any(|entry| entry == Builtin::AdobeRgbCompat.id()));
+    assert!(!rgb.others.iter().any(|entry| entry == Builtin::CoatedCmyk.id()));
     let cmyk = of(DialogMode::Cmyk);
-    assert!(cmyk.others.contains(&Builtin::CoatedCmyk.id().to_string()) && !cmyk.others.contains(&Builtin::Srgb.id().to_string()));
+    assert!(cmyk.others.iter().any(|entry| entry == Builtin::CoatedCmyk.id()) && !cmyk.others.iter().any(|entry| entry == Builtin::Srgb.id()));
     // Every built-in entry is one `file.new` takes for that mode; an installed one is a path.
     for list in &lists {
         let mode = create_params(&options(|o| o.color_mode = list.mode))["mode"].clone();

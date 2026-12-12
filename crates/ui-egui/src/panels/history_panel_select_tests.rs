@@ -510,15 +510,15 @@ fn content_aware_move_step_names_are_translated_in_the_rows_only() {
     assert_eq!(english.len(), french.len());
     let state_text = |rows: &[(bool, String, Option<craft::behavior::IconId>)]| rows.iter().filter(|r| !r.0).map(|r| r.1.clone()).collect::<Vec<_>>();
     assert!(
-        state_text(&english).contains(&"Content-Aware Move Tool".to_string()) && state_text(&english).contains(&"Content-Aware Move Selection".to_string())
+        state_text(&english).iter().any(|entry| entry == "Content-Aware Move Tool") && state_text(&english).iter().any(|entry| entry == "Content-Aware Move Selection")
     );
-    assert!(state_text(&french).contains(&"Outil Déplacement basé sur le contenu".to_string()), "{french:?}");
-    assert!(state_text(&french).contains(&"Sélection déplacée selon le contenu".to_string()), "{french:?}");
+    assert!(state_text(&french).iter().any(|entry| entry == "Outil Déplacement basé sur le contenu"), "{french:?}");
+    assert!(state_text(&french).iter().any(|entry| entry == "Sélection déplacée selon le contenu"), "{french:?}");
     assert!(!state_text(&french).iter().any(|t| t.starts_with("Content-Aware")), "no English left in the state rows: {french:?}");
     let icons = |rows: &[(bool, String, Option<craft::behavior::IconId>)]| rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>();
     assert_eq!(icons(&english), icons(&french), "icons follow the engine name, not the shown text");
     let snapshot_names = |rows: &[(bool, String, Option<craft::behavior::IconId>)]| rows.iter().filter(|r| r.0).map(|r| r.1.clone()).collect::<Vec<_>>();
-    assert!(snapshot_names(&french).contains(&"Content-Aware Move Tool".to_string()), "a user-named snapshot stays literal: {french:?}");
+    assert!(snapshot_names(&french).iter().any(|entry| entry == "Content-Aware Move Tool"), "a user-named snapshot stays literal: {french:?}");
 }
 
 /// The cached rows are rebuilt when the language changes, so a switch does not leave the old language's text up.
@@ -533,7 +533,7 @@ fn cached_history_rows_follow_the_language() {
         let shown = crate::i18n::with_language(lang, || app.doc_queries.history_rows(&app.session, st, || rows(st)));
         shown.iter().map(|r| r.label.as_str().to_string()).collect::<Vec<_>>()
     };
-    assert!(cached(&app, crate::i18n::Lang::EN).contains(&"Content-Aware Move Tool".to_string()));
-    assert!(cached(&app, french).contains(&"Outil Déplacement basé sur le contenu".to_string()), "the English rows were reused");
-    assert!(cached(&app, crate::i18n::Lang::EN).contains(&"Content-Aware Move Tool".to_string()));
+    assert!(cached(&app, crate::i18n::Lang::EN).iter().any(|entry| entry == "Content-Aware Move Tool"));
+    assert!(cached(&app, french).iter().any(|entry| entry == "Outil Déplacement basé sur le contenu"), "the English rows were reused");
+    assert!(cached(&app, crate::i18n::Lang::EN).iter().any(|entry| entry == "Content-Aware Move Tool"));
 }

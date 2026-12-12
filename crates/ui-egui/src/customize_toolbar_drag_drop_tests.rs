@@ -136,9 +136,9 @@ fn a_tool_dropped_inside_a_group_joins_it_and_between_groups_becomes_its_own_gro
     drag(&mut h, from, to);
     let after = lists(&h);
     assert_eq!(after.toolbar.len(), groups + 1, "a new group");
-    let lasso = after.toolbar.iter().position(|tools| tools.contains(&"Lasso".to_string())).unwrap();
+    let lasso = after.toolbar.iter().position(|tools| tools.iter().any(|entry| entry == "Lasso")).unwrap();
     assert_eq!(after.toolbar[lasso + 1], group(&["SingleRowMarquee"]), "right under the Lasso group: {:?}", after.toolbar);
-    assert!(after.toolbar[lasso + 2].contains(&"ObjectSelection".to_string()));
+    assert!(after.toolbar[lasso + 2].iter().any(|entry| entry == "ObjectSelection"));
 }
 
 /// The framework takes a drop on the line just beside the dragged row for no move; at its group's edge that line still
@@ -153,7 +153,7 @@ fn a_tool_dropped_just_beside_itself_at_its_groups_edge_leaves_the_group() {
     hold_drag_on(&mut h, away, to);
     drop_at(&mut h, to);
     let after = lists(&h);
-    let marquee = after.toolbar.iter().position(|tools| tools.contains(&"RectMarquee".to_string())).unwrap();
+    let marquee = after.toolbar.iter().position(|tools| tools.iter().any(|entry| entry == "RectMarquee")).unwrap();
     assert_eq!(after.toolbar[marquee], group(&["RectMarquee", "EllipseMarquee", "SingleRowMarquee"]), "{:?}", after.toolbar);
     assert_eq!(after.toolbar[marquee + 1], group(&["SingleColumnMarquee"]), "a group of its own right under: {:?}", after.toolbar);
     // Rectangular Marquee, the first of its group, onto the line over itself: a group of its own right above.
@@ -259,7 +259,7 @@ fn a_group_dragged_by_the_room_under_its_last_row_moves_whole_and_only_between_g
     drag(&mut h, from, to);
     let after = lists(&h);
     assert_eq!(after.toolbar.len(), before.toolbar.len(), "the group moved, none was split or added");
-    let lasso = after.toolbar.iter().position(|tools| tools.contains(&"Lasso".to_string())).unwrap();
+    let lasso = after.toolbar.iter().position(|tools| tools.iter().any(|entry| entry == "Lasso")).unwrap();
     assert_eq!(after.toolbar[lasso + 1], group(&["Move", "Artboard"]), "{:?}", after.toolbar);
     // Dropped on the line between two rows of another group it is refused: nothing changes.
     let (from, to) = (foot(&h, "Artboard"), below(&h, "QuickSelection"));

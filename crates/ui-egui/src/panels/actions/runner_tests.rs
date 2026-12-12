@@ -1010,9 +1010,9 @@ fn a_check_spelling_step_with_its_dialog_opens_it_and_done_continues() {
     let d = app.ui.type_panels.spell.clone().expect("Check Spelling is open");
     assert!(!d.all_layers, "the dialog opens with Check All Layers as recorded");
     assert_eq!(spelling_items(&app), 1);
-    assert!(!layer_names(&app).contains(&"after".to_string()), "nothing after the dialog ran yet");
+    assert!(!layer_names(&app).iter().any(|entry| entry == "after"), "nothing after the dialog ran yet");
     close_spelling(&mut app);
-    assert!(layer_names(&app).contains(&"after".to_string()), "Done played the rest");
+    assert!(layer_names(&app).iter().any(|entry| entry == "after"), "Done played the rest");
     assert!(app.ui.status.starts_with("Played"), "{}", app.ui.status);
     // With its dialog off, the step checks without opening anything and changes nothing.
     app.session.actions_mut().list.set_dialog(0, 0, false).unwrap();
@@ -1047,7 +1047,7 @@ fn a_check_spelling_step_fails_while_the_dialog_is_open_by_hand() {
     assert_eq!(v["failed"]["error"], "Check Spelling is already open", "{v}");
     let d = app.ui.type_panels.spell.as_ref().expect("the dialog stays open");
     assert!(d.all_layers && d.resume.is_none(), "the hand-opened dialog is kept");
-    assert!(!layer_names(&app).contains(&"after".to_string()));
+    assert!(!layer_names(&app).iter().any(|entry| entry == "after"));
 }
 
 /// A correction step (`action` set) runs as it did before the dialog toggle applied to Check
@@ -1191,7 +1191,7 @@ fn check_spelling_done_keeps_a_recording_error_beside_the_playback_status() {
     app.session.authorize = Some(deny_spelling);
     close_spelling(&mut app);
     app.session.authorize = None;
-    assert!(layer_names(&app).contains(&"after".to_string()), "Done played the rest");
+    assert!(layer_names(&app).iter().any(|entry| entry == "after"), "Done played the rest");
     assert!(app.ui.status_error, "{}", app.ui.status);
     assert!(app.ui.status.contains("spelling denied"), "{}", app.ui.status);
     assert!(app.ui.status.contains("Played"), "{}", app.ui.status);
@@ -1216,7 +1216,7 @@ fn check_spelling_opened_again_while_an_action_waits_keeps_its_continuation() {
     let v = play(&mut app, &json!({"action": "Spell"})).unwrap();
     assert_eq!(v["failed"]["step"], 0, "{v}");
     assert_eq!(app.ui.type_panels.spell.as_ref().and_then(|d| d.resume), token, "the waiting action keeps the dialog");
-    assert!(!layer_names(&app).contains(&"after".to_string()));
+    assert!(!layer_names(&app).iter().any(|entry| entry == "after"));
     close_spelling(&mut app);
     let after = layer_names(&app).iter().filter(|n| *n == "after").count();
     assert_eq!(after, 1, "Done continued the waiting action once");
