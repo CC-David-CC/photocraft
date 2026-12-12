@@ -146,6 +146,11 @@ fn account_state_keeps_dirty_smart_object_work_bound_to_the_project() {
     let context = editor.ctx().clone();
     let (root, revision) = editor.start_account_document(Some((project, &bytes)), None).unwrap();
     editor.run("layer.smartObjects.editContents", json!({"layer":smart_layer.0})).unwrap();
+    // The first Edit Contents now explains that saving updates the parent. Don't
+    // take a recovery snapshot until the user has answered that prompt.
+    let hint = crate::dialogs::alerts::prompt_tagged::<crate::dialogs::alerts::AlertOnce>(&editor).expect("first edit hint");
+    assert!(!editor.account_project_state().unwrap().capturable);
+    crate::dialogs::confirm(&mut editor, &context, hint).unwrap();
     editor.run("layer.new.layer", json!({"name":"Nested edit"})).unwrap();
     let state = editor.account_project_state().unwrap();
     assert_eq!((state.document, state.revision), (root, revision));

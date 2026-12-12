@@ -439,7 +439,7 @@ pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 .find_map(|(key, answer)| input.consume_key(egui::Modifiers::NONE, key).then_some(answer))
         });
         if let Some(choice) = choice
-            && let Some(dialog) = app.framework.dialogs.get_mut_by_id::<UnsavedChangesDialog>(id)
+            && let Some(dialog) = app.framework.dialogs.get_mut_by_id::<HostedUnsavedChangesDialog>(id)
         {
             dialog.set_answer(choice);
             app.framework.dialogs.confirm_by_id(ctx, id);
