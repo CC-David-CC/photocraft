@@ -101,8 +101,10 @@ fn narrow_web_menu_distinguishes_canvas_directions_and_keeps_desktop_shortcuts()
     let _english = crate::i18n::language_scope(crate::i18n::Lang::from_code("en").unwrap());
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 64, "height": 48})).unwrap();
-    let ctx = app.ctx().clone();
-    let full = &items::model(&mut app, &ctx).bar;
+    // A live menu reads the active keymap. The frame installs that map.
+    let mut h = crate::shortcut_dispatch::tests::app_harness(app);
+    let ctx = h.ctx.clone();
+    let full = &items::model(h.state_mut(), &ctx).bar;
     let phone = narrow_web_bar(&ctx, full, Target::Web, 390.0).unwrap();
     let horizontal = CommandRef::new("image.imageRotation.flipCanvasHorizontal");
     let vertical = CommandRef::new("image.imageRotation.flipCanvasVertical");
@@ -118,5 +120,7 @@ fn narrow_web_menu_distinguishes_canvas_directions_and_keeps_desktop_shortcuts()
     assert!(narrow_web_bar(&ctx, full, Target::Linux, 390.0).is_none());
     assert_eq!(full.find(&horizontal).unwrap().label, "Flip Canvas Horizontal");
     assert_eq!(full.find(&vertical).unwrap().label, "Flip Canvas Vertical");
-    assert!(full.find(&export).unwrap().shortcut.is_some());
+    let chord = craft::ui::runtime::commands::chord(&ctx, &crate::shortcut_dispatch::keymap_command("file.export.exportAs"));
+    assert!(chord.is_some());
+    assert_eq!(full.find(&export).unwrap().shortcut, chord);
 }
