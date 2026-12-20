@@ -35,11 +35,51 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let model = items::model(app, &ctx);
     let narrow = narrow_web_bar(&ctx, &model.bar, items::target(&ctx), ctx.content_rect().width());
-    MenuBarUi::new(narrow.as_deref().unwrap_or(&model.bar))
-        .mnemonics(mnemonic_letters(crate::i18n::current().code()))
-        .help_search(true)
-        .keyboard(!(gate.modal || gate.recording_shortcut))
-        .show(ui);
+    let shown = narrow.as_deref().unwrap_or(&model.bar);
+    let bar =
+        MenuBarUi::new(shown).mnemonics(mnemonic_letters(crate::i18n::current().code())).help_search(true).keyboard(!(gate.modal || gate.recording_shortcut));
+    if narrow.is_some() {
+        bar.custom_content(&|key, ui| show_narrow_export(shown, key, ui)).show(ui);
+    } else {
+        bar.show(ui);
+    }
+}
+
+const NARROW_EXPORT: &str = "photocraft-narrow-export";
+
+fn narrow_export_row(node: &Node) -> bool {
+    matches!(node, Node::Item(item) if matches!(item.command.id.as_str(), "file.export.exportAs" | "file.export.saveForWebLegacy"))
+}
+
+fn narrow_export_rows<'a>(bar: &'a MenuBar, key: &str) -> Option<&'a [Node]> {
+    bar.menu(craft::menu::MenuRole::File)?.children.iter().find_map(|node| match node {
+        Node::Submenu { children, custom: Some(id), .. } if id == key => Some(children.as_slice()),
+        _ => None,
+    })
+}
+
+// A command row resolves its runtime shortcut even if its model chord is
+// absent. Suppress the painted hint explicitly on these two rows only.
+fn show_narrow_export(bar: &MenuBar, key: &str, ui: &mut egui::Ui) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+    let Some(nodes) = narrow_export_rows(bar, key) else { return };
+    for node in nodes {
+        if let Node::Item(item) = node
+            && narrow_export_row(node)
+        {
+            let mut row = MenuItem::command(item.command.clone()).label(item.label.clone()).enabled(item.enabled).id_salt(item.command.key()).hide_shortcut();
+            if let Some(tint) = item.tint {
+                row = row.tint(tint);
+            }
+            if let Some(key) = &item.key {
+                row = row.automation_key(key.as_str());
+            }
+            row.show(ui);
+        } else {
+            craft::menu::context::rows(ui, std::slice::from_ref(node));
+        }
+    }
 }
 
 /// On a phone the flyout can have only 100 points alongside the first menu.
@@ -74,6 +114,16 @@ fn narrow_web_bar(ctx: &egui::Context, bar: &Tracked<MenuBar>, target: Target, w
         let mut shown = (**bar).clone();
         for menu in &mut shown.menus {
             shorten(&mut menu.children);
+            if menu.role == craft::menu::MenuRole::File {
+                for node in &mut menu.children {
+                    if let Node::Submenu { children, custom, .. } = node
+                        && children.iter().any(narrow_export_row)
+                        && children.iter().any(|row| matches!(row, Node::Item(item) if item.enabled))
+                    {
+                        *custom = Some(NARROW_EXPORT.into());
+                    }
+                }
+            }
         }
         Tracked::new(shown)
     }))
@@ -114,6 +164,9 @@ fn narrow_web_menu_distinguishes_canvas_directions_and_keeps_desktop_shortcuts()
     assert_eq!(phone.find(&horizontal).unwrap().tooltip.as_deref(), Some("Flip Canvas Horizontal"));
     assert_eq!(phone.find(&export).unwrap().label, "Export As…");
     assert!(phone.find(&export).unwrap().shortcut.is_none());
+    let rows = narrow_export_rows(&phone, NARROW_EXPORT).unwrap();
+    assert_eq!(rows.iter().filter(|node| narrow_export_row(node)).count(), 2);
+    assert!(narrow_export_rows(full, NARROW_EXPORT).is_none());
     let quick = CommandRef::new("file.export.quickExportAsPng");
     assert_eq!(phone.find(&quick), full.find(&quick));
     assert!(narrow_web_bar(&ctx, full, Target::Web, 1366.0).is_none());
