@@ -763,3 +763,114 @@ fn unconfirmed_download_names_the_document_but_keeps_it_unsaved() {
     app.save_as(Some("download.psd".into())).unwrap();
     assert!(!app.has_unsaved_work());
 }
+
+#[test]
+fn account_canvas_flip_and_export_use_native_pixels_and_a_single_undo() {
+    use photocraft_codecs::{ChannelLayout, Format, Image, SampleType, decode};
+    let pixels: Vec<u8> = (0..1026u32).flat_map(|i| [(i % 251) as u8, (i / 513 * 255) as u8, (i % 41) as u8]).collect();
+    let image = Image::from_raw(513, 2, ChannelLayout::Rgb, SampleType::U8, pixels).unwrap();
+    let input = photocraft_codecs::encode(&image, Format::Png, &Default::default()).unwrap();
+    let mut editor = PhotocraftApp::new(
+        Session::new(),
+        Services { import: app().services.import.take(), account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() },
+    );
+    editor.start_account_import("Sample.png", &input).unwrap();
+    let (id, revision) = editor.finish_account_import().unwrap().unwrap();
+    let original = identity(&editor);
+    let initial = json!({"revision": revision.to_string()});
+    let (summary, bytes) = editor.capture_account_png(id, None, &initial).unwrap();
+    assert_eq!(summary, json!({"revision": revision.to_string(), "width": 513, "height": 2}));
+    assert_eq!(identity(&editor), original);
+    let baseline = decode(&bytes).unwrap();
+    assert_eq!((baseline.width(), baseline.height()), (513, 2));
+    let stride = baseline.data().len() / (513 * 2);
+    let mut expected = Vec::new();
+    for row in baseline.data().chunks_exact(513 * stride) {
+        for pixel in row.chunks_exact(stride).rev() {
+            expected.extend_from_slice(pixel);
+        }
+    }
+    assert_ne!(expected.as_slice(), baseline.data());
+    let edit = editor.execute_account_operation(id, None, "image.flip_horizontal", initial.clone()).unwrap();
+    let current = identity(&editor);
+    assert_ne!(current.2, revision);
+    assert_eq!(edit, json!({"revision":current.2.to_string(),"width":513,"height":2}));
+    assert!(editor.execute_account_operation(id, None, "image.flip_horizontal", initial.clone()).is_err());
+    assert!(editor.capture_account_png(id, None, &initial).is_err());
+    let (receipt, bytes) = editor.capture_account_png(id, None, &json!({"revision":current.2.to_string()})).unwrap();
+    assert_eq!(receipt, edit);
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let flipped = decode(&bytes).unwrap();
+    assert_eq!((flipped.width(), flipped.height()), (513, 2));
+    assert_eq!(flipped.data(), expected.as_slice());
+    assert_eq!(identity(&editor), current);
+    assert_eq!(current.1, None);
+    assert_eq!(current.3, original.3);
+    assert!(editor.session.active().unwrap().is_dirty());
+    editor.run("edit.undo", json!({})).unwrap();
+    let restored = json!({"revision":identity(&editor).2.to_string()});
+    let (_, bytes) = editor.capture_account_png(id, None, &restored).unwrap();
+    assert_eq!(decode(&bytes).unwrap().data(), baseline.data());
+    assert_eq!(identity(&editor).1, None);
+}
+
+fn assert_account_canvas_blocked(editor: &mut PhotocraftApp, id: photocraft_doc::DocId, path: Option<&str>, args: serde_json::Value) {
+    let before = identity(editor);
+    assert!(editor.capture_account_png(id, path, &args).is_err());
+    assert!(editor.execute_account_operation(id, path, "image.flip_horizontal", args).is_err());
+    assert_eq!(identity(editor), before);
+}
+
+#[test]
+fn account_canvas_requires_the_exact_binding_and_revision_only() {
+    let mut editor = app();
+    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let state = editor.account_project_state().unwrap();
+    let revision = state.revision.to_string();
+    let args = json!({"revision":revision});
+    let id = state.document;
+    assert_account_canvas_blocked(&mut editor, photocraft_doc::DocId(id.0.wrapping_add(1)), None, args.clone());
+    assert_account_canvas_blocked(&mut editor, id, Some("Pictures/Other.pcraft"), args.clone());
+    for invalid in [
+        json!(null),
+        json!({}),
+        json!({"revision":state.revision}),
+        json!({"revision":format!("0{revision}")}),
+        json!({"revision":revision,"path":"Output.png"}),
+        json!({"revision":revision,"format":"jpeg"}),
+    ] {
+        assert_account_canvas_blocked(&mut editor, id, None, invalid);
+    }
+    assert!(editor.execute_account_operation(id, None, "image.imageRotation.flipCanvasHorizontal", args.clone()).is_err());
+    editor.services.account_save = None;
+    assert_account_canvas_blocked(&mut editor, id, None, args);
+}
+
+#[test]
+fn account_canvas_never_finishes_a_human_edit_or_runs_during_a_save() {
+    let mut editor = app();
+    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let path = "Pictures/Design.pcraft";
+    editor.session.active_mut().unwrap().path = Some(path.into());
+    let state = editor.account_project_state().unwrap();
+    let args = json!({"revision":state.revision.to_string()});
+    editor.set_account_editor_context(&egui::Context::default());
+    let layer = editor.session.active().unwrap().active_layer.unwrap();
+    editor.layers_rename = Some(layer);
+    assert!(editor.account_project_state().unwrap().unfinished_edit);
+    assert_account_canvas_blocked(&mut editor, state.document, Some(path), args.clone());
+    assert_eq!(editor.layers_rename, Some(layer));
+    editor.layers_rename = None;
+    editor.capture_account_png(state.document, Some(path), &args).unwrap();
+    assert!(editor.begin_account_autosave(state.document, state.revision, path).unwrap());
+    assert!(editor.account_project_state().unwrap().operation_pending);
+    assert_account_canvas_blocked(&mut editor, state.document, Some(path), args);
+}
+
+#[test]
+fn account_canvas_blocks_an_oversized_side_before_edit_or_encoding() {
+    let mut editor = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+    editor.run("file.new", json!({"width":4097,"height":1,"name":"Wide"})).unwrap();
+    let state = editor.account_project_state().unwrap();
+    assert_account_canvas_blocked(&mut editor, state.document, None, json!({"revision":state.revision.to_string()}));
+}

@@ -235,6 +235,43 @@ impl PhotocraftApp {
         Ok(())
     }
 
+    // These two synchronous account actions are for small, finished canvases.
+    // Never commit a person's gesture, end a text edit or wait behind a save.
+    fn account_canvas(&self, document: DocId, path: Option<&str>, args: &serde_json::Value) -> Result<(&Document, u64), String> {
+        let state = self.account_project_state().ok_or("The PhotoCraft document is unavailable")?;
+        let live = self.session.active().ok_or("The PhotoCraft document closed")?;
+        let fields = args.as_object().ok_or("A PhotoCraft revision is required")?;
+        if state.document != document
+            || live.doc.id != document
+            || live.path.as_deref() != path
+            || fields.len() != 1
+            || fields.get("revision").and_then(|v| v.as_str()) != Some(state.revision.to_string().as_str())
+        {
+            return Err("The PhotoCraft document or revision changed".into());
+        }
+        if !state.capturable || state.unfinished_edit || state.operation_pending || self.account_import_pending() {
+            return Err("Finish the active PhotoCraft edit or operation first".into());
+        }
+        let size = live.doc.size;
+        if size.is_empty() || size.width > 4096 || size.height > 4096 || size.area() > 4 * 1024 * 1024 {
+            return Err("The PhotoCraft canvas is too large for this operation".into());
+        }
+        Ok((&live.doc, state.revision))
+    }
+
+    /// Return a full-resolution composite of this exact canvas without adopting
+    /// a new file, advancing history or exposing a destination to the encoder.
+    pub fn capture_account_png(&self, document: DocId, path: Option<&str>, args: &serde_json::Value) -> Result<(serde_json::Value, Vec<u8>), String> {
+        let (doc, revision) = self.account_canvas(document, path, args)?;
+        let options = photocraft_io::ExportOptions { xmp: photocraft_io::XmpEmbed::None, strip_exif: true, ..Default::default() };
+        let png =
+            photocraft_io::export_flat(doc, photocraft_codecs::Format::Png, &options).map_err(|_| "PhotoCraft could not encode the current canvas as PNG")?;
+        if png.bytes.is_empty() || png.bytes.len() > 20 * 1024 * 1024 {
+            return Err("The PNG exceeds the PhotoCraft browser export limit".into());
+        }
+        Ok((serde_json::json!({"revision":revision.to_string(),"width":doc.size.width,"height":doc.size.height}), png.bytes))
+    }
+
     /// Dispatch a scoped browser host operation against the same editable
     /// document and command implementation as the native Layers panel.
     pub fn execute_account_operation(
@@ -245,6 +282,12 @@ impl PhotocraftApp {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         use serde_json::json;
+        if command == "image.flip_horizontal" {
+            let size = self.account_canvas(document, path, &args)?.0.size;
+            self.run("image.imageRotation.flipCanvasHorizontal", json!({})).map_err(|_| "PhotoCraft could not flip the canvas")?;
+            let revision = self.session.active().ok_or("The PhotoCraft document closed")?.revision;
+            return Ok(json!({"revision":revision.to_string(),"width":size.width,"height":size.height}));
+        }
         let state = self.account_project_state().ok_or("The PhotoCraft document is unavailable")?;
         let live = self
             .session

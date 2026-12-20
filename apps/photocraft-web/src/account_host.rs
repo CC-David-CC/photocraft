@@ -240,6 +240,7 @@ struct OperationRequest {
     document: DocId,
     path: Option<String>,
     command: String,
+    encoded_args: String,
     args: serde_json::Value,
 }
 
@@ -247,9 +248,31 @@ impl OperationRequest {
     fn read(data: &JsValue) -> Option<Self> {
         let path = field(data, "path")?;
         let path = if path.is_null() { None } else { Some(path.as_string().filter(|path| path.len() <= 2048)?) };
-        let command = text(data, "command").filter(|value| matches!(value.as_str(), "document.inspect" | "layer.rename"))?;
-        let args = text(data, "args").filter(|value| value.len() <= 2048)?;
-        Some(Self { id: request_id(data)?, document: DocId(text(data, "documentId")?.parse().ok()?), path, command, args: serde_json::from_str(&args).ok()? })
+        let command = text(data, "command")
+            .filter(|value| matches!(value.as_str(), "document.inspect" | "layer.rename" | "image.flip_horizontal" | "document.export_png"))?;
+        let encoded_args = text(data, "args").filter(|value| value.len() <= 2048)?;
+        let args = serde_json::from_str(&encoded_args).ok()?;
+        Some(Self { id: request_id(data)?, document: DocId(text(data, "documentId")?.parse().ok()?), path, command, encoded_args, args })
+    }
+
+    // The same-origin host holds the one-use approval only while this request
+    // is live. A late frame message must not authorize a cancelled operation.
+    fn admit_canvas(&self, window: &Window, generation: &str) -> Result<(), String> {
+        let request = Object::new();
+        put(&request, "requestId", self.id.as_str())?;
+        put(&request, "generation", generation)?;
+        put(&request, "documentId", self.document.0.to_string())?;
+        put(&request, "path", self.path.as_deref().map_or(JsValue::NULL, JsValue::from_str))?;
+        put(&request, "command", self.command.as_str())?;
+        put(&request, "args", self.encoded_args.as_str())?;
+        let allowed = field(window.as_ref(), "__webosPhotoCommit")
+            .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+            .and_then(|gate| gate.call1(window.as_ref(), request.as_ref()).ok())
+            .and_then(|value| value.as_bool());
+        if allowed != Some(true) {
+            return Err("The PhotoCraft operation is no longer active".into());
+        }
+        Ok(())
     }
 }
 
@@ -648,20 +671,49 @@ impl AccountHost {
     }
 
     pub fn apply_operation(&self, app: &mut PhotocraftApp, browser_work_pending: bool) -> Result<(), String> {
-        let Some(op) = self.exchange.borrow_mut().operation.take() else { return Ok(()) };
-        let result = if browser_work_pending && op.command != "document.inspect" {
+        let (op, pending) = {
+            let mut inbox = self.exchange.borrow_mut();
+            let Some(op) = inbox.operation.take() else { return Ok(()) };
+            let pending = inbox.close.is_some()
+                || inbox.close_approved
+                || inbox.dialog.is_some()
+                || inbox.pending.is_some()
+                || inbox.reply.is_some()
+                || inbox.save_uncertain
+                || inbox.recovery.is_some()
+                || inbox.save_capture.is_some()
+                || inbox.dispatching_capture.is_some()
+                || inbox.session_lease.is_some()
+                || inbox.session_finalized
+                || !inbox.session_commands.is_empty();
+            (op, pending)
+        };
+        let canvas = matches!(op.command.as_str(), "image.flip_horizontal" | "document.export_png");
+        let result = if (browser_work_pending && op.command != "document.inspect") || (canvas && pending) {
             Err("Finish the active PhotoCraft browser operation first".into())
+        } else if canvas && let Err(error) = op.admit_canvas(&self.window, &self.parent.generation) {
+            Err(error)
+        } else if op.command == "document.export_png" {
+            app.capture_account_png(op.document, op.path.as_deref(), &op.args).map(|(info, bytes)| (info, Some(bytes)))
         } else {
-            app.execute_account_operation(op.document, op.path.as_deref(), &op.command, op.args)
+            app.execute_account_operation(op.document, op.path.as_deref(), &op.command, op.args).map(|info| (info, None))
         };
         let message = packet("photocraft:account-operation-result")?;
         put(&message, "requestId", op.id)?;
         put(&message, "documentId", op.document.0.to_string())?;
+        let transfer = Array::new();
         match result {
-            Ok(value) => put(&message, "result", value.to_string())?,
+            Ok((value, bytes)) => {
+                put(&message, "result", value.to_string())?;
+                if let Some(bytes) = bytes {
+                    let buffer = Uint8Array::from(bytes.as_slice()).buffer();
+                    put(&message, "bytes", buffer.clone())?;
+                    transfer.push(buffer.as_ref());
+                }
+            }
             Err(error) => put(&message, "message", error)?,
         }
-        self.parent.send(&message, &Array::new())
+        self.parent.send(&message, &transfer)
     }
 
     pub fn publish_project_state(&self, app: &PhotocraftApp, browser_work_pending: bool) -> Result<(), String> {
