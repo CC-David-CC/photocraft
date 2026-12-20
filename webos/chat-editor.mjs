@@ -12,6 +12,30 @@ const changed = revision => ({status:'document-changed',applied:false,revision})
 const text = (value,isError=false) => ({content:[{type:'text',text:JSON.stringify(value)}],isError});
 const unknown = () => Object.assign(Error('Check the canvas and Files. Do not repeat the action.'),{outcome:'unknown'});
 const encoder = new TextEncoder();
+// The native account inbox runs before the UI handles input and publishes
+// its revision. Let the editor paint before checking two consecutive samples.
+// No command is issued while waiting, even if the tab stops painting.
+async function settleRead(win,signal,observe) {
+  const deadline = AbortSignal.any([signal,AbortSignal.timeout(3000)]);
+  let previous;
+  for (let n=0; n<4; n++) {
+    deadline.throwIfAborted();
+    await new Promise((resolve,reject)=>{
+      const stop = () => { win.cancelAnimationFrame(id); reject(deadline.reason); };
+      const id = win.requestAnimationFrame(()=>{
+        deadline.removeEventListener('abort',stop);
+        resolve();
+      });
+      deadline.addEventListener('abort',stop,{once:true});
+    });
+    deadline.throwIfAborted();
+    const current = observe();
+    if (n>=2 && previous === current.revision) return current;
+    previous = current.revision;
+  }
+  fail();
+}
+
 async function preview(bytes,width,height,maxSide,screen) {
   requireLive(Number.isInteger(maxSide) && maxSide >= 1 && maxSide <= 1024);
   let image = screen ? null : new Blob([bytes],{type:'image/png'});
@@ -72,13 +96,14 @@ export function createPhotoEditor({state,native,frame,files,save,notifyFolder,au
       busy = true;
       let admitted = false, capture, started = false;
       try {
-        const basis = state();
-        const {revision,humanGeneration} = basis;
-        const current = () => {
+        let basis = state();
+        const {humanGeneration} = basis;
+        let {revision} = basis;
+        const current = (expected=basis) => {
           signal.throwIfAborted();
           guard();
           live();
-          requireLive(equal(basis,state()) && equal(action,input));
+          requireLive(equal(expected,state()) && equal(action,input));
         };
         current();
         const placement = name === 'command_run' && args.id === 'file.placeEmbedded';
@@ -98,6 +123,15 @@ export function createPhotoEditor({state,native,frame,files,save,notifyFolder,au
           }
           if (name !== 'doc_inspect' || !equal(next,basis) || BigInt(revision) < BigInt(target.revision) ||
               humanGeneration < target.humanGeneration) return changed(revision);
+          if (humanGeneration > target.humanGeneration) {
+            basis = await settleRead(win,signal,()=>{
+              const seen = state();
+              requireLive(BigInt(seen.revision) >= BigInt(revision));
+              revision = seen.revision;
+              current({...basis,revision});
+              return seen;
+            });
+          }
         }
         if (cancelling && (!ownJob || args.job !== ownJob))
           return text('Only the job started by this link can be cancelled.',true);
@@ -134,6 +168,19 @@ export function createPhotoEditor({state,native,frame,files,save,notifyFolder,au
         if (saving && packet?.outcome === 'captured') capture = packet;
         requireLive(admitted && packet?.generation === generation && packet.documentId === documentId);
         if (packet.message) {
+          // account_canvas rejects these requests before command dispatch.
+          // photoTool has published the new state. Do not adopt it here:
+          // only another explicit inspection may advance this writer.
+          if (command === 'mcp.call' && (name === 'doc_inspect' || name === 'command_run') &&
+              packet.message === 'The PhotoCraft document or revision changed') {
+            const next = packet.projectState;
+            requireLive(next?.documentId === documentId && next.available === true && next.capturable === true &&
+              next.unfinishedEdit === false && next.operationPending === false && decimal(next.revision) &&
+              BigInt(next.revision) > BigInt(revision) && !Object.hasOwn(packet,'result') &&
+              !Object.hasOwn(packet,'bytes') && !Object.hasOwn(packet,'outcome'));
+            current({...basis,revision:next.revision});
+            return changed(next.revision);
+          }
           current();
           return {...text(String(packet.message).slice(0,512),true),revision};
         }
