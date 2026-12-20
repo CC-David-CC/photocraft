@@ -31,3 +31,21 @@ Open a saved `.pcraft` project or create a new canvas before inspecting or editi
 - A batch runs ordered synchronous edits. Earlier successful edits can remain if a later step fails. Read the document before retrying anything.
 
 The account adapter uses scoped Files, revision checks and captured render results. It does not provide general filesystem access, arbitrary control calls, a second independent pointer, or separate human and agent histories.
+
+## Browser graphics checks on 20 December 2026
+
+The optimized web build from `07b7ae10` worked with hardware graphics and with software rendering in these tests. A dedicated GPU was optional for the tasks below. Software was slower on this machine.
+
+| Browser on Linux | Desktop at 1320 px | Touch emulation at 390 px |
+|---|---|---|
+| Chromium 141, NVIDIA GTX 1060, WebGL 2 | Passed | Passed |
+| Chromium 159, Intel UHD 620, hardware WebGPU available | Passed | Passed |
+| Chromium 159, SwiftShader software rendering | Passed | Passed |
+
+All six runs exercised 27 linked tools. Each included 80 command attempts covering successful operations and expected refusals. The checks built a layered drawing, exported a mirror copy and individual layers, saved data sets, reopened the project and cancelled a running placement. An independent reader checked the project archive, layer pixels, embedded images, exported PNGs, CSV and write receipts. Decoded image pixels agreed across the six runs. File bytes can vary between exports.
+
+A separate test used the pointer to draw while an agent had the document open. The next outdated edit was rejected. After undo, redo, save and reopen, both the 438 painted pixels and the 224 orange pixels from the agent edit were present.
+
+Two more runs replaced a file with a different file containing identical bytes, before and during save. Both refused to overwrite it and retained the open draft. A workspace change also preserved the link, and a simulated account retirement ended access.
+
+The tests ran the packaged WebOS wrapper and the optimized browser engine locally. They used a scripted tool provider and simulated account storage. Physical phones, paid model behavior and persistent account storage on ksu.codes still need separate verification. The web package used the bundled Inter and JetBrains fonts. These results do not establish coverage for optional CJK fonts.
