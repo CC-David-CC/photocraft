@@ -6,6 +6,7 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use crate::{PhotocraftApp, dialogs::discard_ui};
 
+mod linked;
 mod nested;
 
 const TYPE_DRAFT: &[u8] = b"PCDRAFT1";
@@ -159,6 +160,7 @@ impl RecoveryRevision {
 
 #[derive(Default)]
 pub(crate) struct AccountSaveState {
+    linked_job: Option<(DocId, photocraft_engine::jobs::JobId)>,
     last_ticket: u64,
     pending: Option<Pending>,
     pub(super) document: Option<DocId>,
@@ -235,7 +237,7 @@ impl PhotocraftApp {
         Ok(())
     }
 
-    // These two synchronous account actions are for small, finished canvases.
+    // Synchronous account actions are for small, finished canvases.
     // Never commit a person's gesture, end a text edit or wait behind a save.
     fn account_canvas(&self, document: DocId, path: Option<&str>, args: &serde_json::Value) -> Result<(&Document, u64), String> {
         let state = self.account_project_state().ok_or("The PhotoCraft document is unavailable")?;

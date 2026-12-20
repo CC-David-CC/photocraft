@@ -86,6 +86,7 @@ fn run_waiting(app: &mut PhotocraftApp, wait: bool, run: impl FnOnce(&mut Photoc
 /// The methods that only hand the window input (it reaches a region as a hand's does) or only read: every other method
 /// may change what a settling region shows, so it counts as a command run (`PhotocraftApp::commands_run`).
 const INPUT_OR_READ: &[&str] = &[
+    "app.preview",
     "engine.commands",
     "jobs.list",
     "ui.capsLock",
@@ -131,6 +132,9 @@ mod pointer_color_picker_sample_tests;
 mod tests;
 
 pub(super) const METHODS: &[&str] = &[
+    "app.closeDocument",
+    "app.preview",
+    "app.selectDocument",
     "app.open",
     "app.quit",
     "app.save",

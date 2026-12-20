@@ -997,7 +997,7 @@ impl PhotocraftMcp {
         to_result(b.call_read("engine.execute", json!({"command": "document.inspect", "params": params})).await)
     }
 
-    #[tool(description = "Render the flattened document and return it as a PNG image (bridge mode: window screenshot).")]
+    #[tool(description = "Render the flattened document as a PNG. The GUI uses the active document. Older GUI versions return a window screenshot.")]
     async fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> Result<CallToolResult, McpError> {
         let max = p.max_side.unwrap_or(1024);
         if let Some(r) = self
@@ -1020,24 +1020,52 @@ impl PhotocraftMcp {
             return Ok(no_backend());
         };
         if p.index.is_some() {
-            return Ok(fail("`index` is only supported in headless mode; bridge previews capture the app window"));
+            return Ok(fail("`index` is only supported in headless mode; select the active document first"));
         }
-        self.screenshot(&b, Some(max)).await
+        if max > MAX_PREVIEW_SIDE {
+            return Ok(fail(format!("automation preview side exceeds {MAX_PREVIEW_SIDE} pixels")));
+        }
+        let reply = match b.call_read("app.preview", json!({"maxSide":max})).await {
+            Ok(reply) => reply,
+            // Preserve the established window preview only on old versions
+            // without the document method. Never retry a failed render.
+            Err(AutomationError::App(message)) if message.starts_with("unknown method `app.preview`") || message == "unknown tool `app.preview`" => {
+                return self.screenshot(&b, Some(max)).await;
+            }
+            Err(error) => return Ok(fail(error)),
+        };
+        let Some(data) = reply.get("base64").and_then(Value::as_str).filter(|_| reply["mimeType"] == "image/png") else {
+            return Ok(fail("Missing document preview PNG."));
+        };
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => bytes,
+            _ => return Ok(fail("Invalid document preview PNG.")),
+        };
+        if let Err(error) = check_png(bytes.len()) {
+            return Ok(fail(error));
+        }
+        Ok(png_result(&bytes, format!("flattened preview (max side {max})")))
     }
 
     #[tool(description = "Make the document at `index` active.")]
     async fn doc_select(&self, Parameters(p): Parameters<SelectParams>) -> Result<CallToolResult, McpError> {
         match self.headless_op(move |h| h.select(p.index)).await {
             Some(r) => to_result(r),
-            None => bridge_only_headless("doc_select"),
+            None => match self.bridge_client() {
+                Some(b) => to_result(b.call("app.selectDocument", json!({"index":p.index})).await),
+                None => Ok(no_backend()),
+            },
         }
     }
 
-    #[tool(description = "Close a document (default: the active one) without saving.")]
+    #[tool(description = "Close a document (default: active). In the GUI, only the active saved tab without unsaved changes can close.")]
     async fn doc_close(&self, Parameters(p): Parameters<DocIndex>) -> Result<CallToolResult, McpError> {
         match self.headless_op(move |h| h.close(p.index)).await {
             Some(r) => to_result(r),
-            None => bridge_only_headless("doc_close"),
+            None => match self.bridge_client() {
+                Some(b) => to_result(b.call("app.closeDocument", p.index.map_or_else(|| json!({}), |index| json!({"index":index}))).await),
+                None => Ok(no_backend()),
+            },
         }
     }
 
@@ -1202,10 +1230,6 @@ fn same_target(a: Option<&Target>, b: Option<&Target>) -> bool {
         (None, None) => true,
         _ => false,
     }
-}
-
-fn bridge_only_headless(name: &str) -> Result<CallToolResult, McpError> {
-    Ok(fail(format!("`{name}` is only available in headless mode (in the GUI use the window/tab UI or control_call)")))
 }
 
 impl PhotocraftMcp {

@@ -2443,3 +2443,27 @@ fn the_unsaved_changes_prompt_is_listed_as_discard_and_answered_by_that_id() {
     crate::canvas::testing::frame(&mut app);
     assert!(app.session.documents().is_empty(), "Don't Save closed the document");
 }
+
+#[test]
+fn desktop_mcp_select_preview_and_close_preserve_unfinished_documents() {
+    use base64::Engine as _;
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let ctx = app.ctx().clone();
+    for width in [36, 48] {
+        app.run("file.new", json!({"width":width,"height":24})).unwrap();
+    }
+    let change = call(&mut app, &ctx, "app.selectDocument", json!({"index":0}));
+    assert_eq!(change["ok"], true, "{change}");
+    assert_eq!(app.session.active_index(), Some(0));
+    let response = call(&mut app, &ctx, "app.preview", json!({"maxSide":18}));
+    let png = base64::engine::general_purpose::STANDARD.decode(response["result"]["base64"].as_str().unwrap()).unwrap();
+    assert_eq!(photocraft_codecs::decode(&png).unwrap().dimensions(), (18, 12));
+    assert_eq!(call(&mut app, &ctx, "app.preview", json!({"maxSide":2049}))["ok"], false);
+    assert_eq!(call(&mut app, &ctx, "app.selectDocument", json!({"index":8}))["ok"], false);
+    assert_eq!(call(&mut app, &ctx, "app.closeDocument", json!({}))["ok"], false);
+    app.run("layer.new.layer", json!({"name":"Human edit"})).unwrap();
+    assert_eq!(call(&mut app, &ctx, "app.closeDocument", json!({"index":0}))["ok"], false);
+    assert_eq!(call(&mut app, &ctx, "app.closeDocument", json!({"index":1}))["ok"], false);
+    assert_eq!(app.session.documents().len(), 2);
+    assert_eq!(app.session.active_index(), Some(0));
+}

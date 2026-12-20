@@ -874,3 +874,153 @@ fn account_canvas_blocks_an_oversized_side_before_edit_or_encoding() {
     let state = editor.account_project_state().unwrap();
     assert_account_canvas_blocked(&mut editor, state.document, None, json!({"revision":state.revision.to_string()}));
 }
+
+#[test]
+fn the_linked_photo_tools_observe_native_edits_and_refuse_stale_or_out_of_scope_batches() {
+    let mut editor = app();
+    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let state = editor.account_project_state().unwrap();
+    let id = state.document;
+    let revision = state.revision.to_string();
+    let call = |rev: &str, name: &str, args: serde_json::Value| json!({"revision":rev,"name":name,"arguments":args});
+    let list = editor.execute_linked_tool(id, None, call(&revision, "command_list", json!({"id":"layer.new.layer"}))).unwrap();
+    assert_eq!(list["result"][0]["id"], "layer.new.layer");
+    let initial = editor.execute_linked_tool(id, None, call(&revision, "doc_inspect", json!({}))).unwrap();
+    let steps = json!([{"id":"layer.new.layer","params":{"name":"Agent sky"}},{"id":"file.closeAll"}]);
+    assert!(editor.execute_linked_tool(id, None, call(&revision, "command_batch", json!({"steps":steps}))).is_err());
+    assert_eq!(editor.execute_linked_tool(id, None, call(&revision, "doc_inspect", json!({}))).unwrap(), initial);
+    let change = call(&revision, "command_run", steps[0].clone());
+    assert!(editor.execute_linked_tool(id, Some("Pictures/Other.pcraft"), change.clone()).is_err());
+    let edited = editor.execute_linked_tool(id, None, change.clone()).unwrap();
+    assert_ne!(edited["revision"], revision);
+    assert!(editor.execute_linked_tool(id, None, change).is_err());
+    assert!(editor.session.active().unwrap().doc.walk().into_iter().any(|(_, _, l)| l.name == "Agent sky"));
+    editor.run("edit.undo", json!({})).unwrap();
+    assert!(!editor.session.active().unwrap().doc.walk().into_iter().any(|(_, _, l)| l.name == "Agent sky"));
+    let redo = call(&identity(&editor).2.to_string(), "command_batch", json!({"steps":[{"id":"edit.redo"},{"id":"image.imageRotation.flipCanvasVertical"}]}));
+    let done = editor.execute_linked_tool(id, None, redo).unwrap();
+    assert_eq!(done["result"]["failed"], 0, "{done}");
+    assert_eq!(done["result"]["completed"], 2);
+    assert!(editor.session.active().unwrap().doc.walk().into_iter().any(|(_, _, l)| l.name == "Agent sky"));
+    let current = identity(&editor).2.to_string();
+    for bad in [
+        json!({"id":"file.open"}),
+        json!({"id":"layer.new.layer","params":{"path":"Other"}}),
+        json!({"id":"edit.undo","wait":false}),
+        json!({"id":"edit.undo","params":{"document":1}}),
+    ] {
+        assert!(editor.execute_linked_tool(id, None, call(&current, "command_run", bad)).is_err());
+    }
+    assert_eq!(identity(&editor).2.to_string(), current);
+}
+
+#[test]
+fn account_imports_are_byte_scoped_and_exporting_a_batch_preserves_the_editor() {
+    let mut editor = app();
+    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
+    let state = editor.account_project_state().unwrap();
+    let id = state.document;
+    let revision = state.revision.to_string();
+    let (_, png) = editor.capture_account_png(id, None, &json!({"revision":revision})).unwrap();
+    let place = |path: &str| json!({"name":"doc_place","revision":revision,"arguments":{"path":path}});
+    let request = place("/workspace/Pictures/Layer.png");
+    for name in ["/tmp/Input.png", "/workspace/Pictures/../Other.png", "/workspace/Pictures/Input.jpg"] {
+        assert!(editor.import_linked_file(id, None, place(name), png.clone()).is_err());
+    }
+    let mut large = png.clone();
+    large[16..20].copy_from_slice(&4097u32.to_be_bytes());
+    assert!(editor.import_linked_file(id, None, request.clone(), large).is_err());
+    assert_eq!(identity(&editor).2, state.revision);
+    let placed = editor.import_linked_file(id, None, request.clone(), png.clone()).unwrap();
+    assert!(editor.import_linked_file(id, None, request, png).is_err());
+    let layer = placed["result"]["layer"].as_u64().unwrap();
+    let define = |kind: &str| {
+        json!({"name":"command_run","revision":placed["revision"],
+        "arguments":{"id":"image.variables.define","params":{"defs":[{"name":"show","layer":layer,"type":kind}]}}})
+    };
+    assert!(editor.execute_linked_tool(id, None, define("pixelReplacement")).is_err());
+    let defined = editor.execute_linked_tool(id, None, define("visibility")).unwrap();
+    let read = json!({"revision":defined["revision"],"name":"doc_import_data_sets","arguments":{"path":"/workspace/Sets.csv"}});
+    let sets = editor.import_linked_file(id, None, read, b"DataSet,show\nDay,true\nNight,false\n".to_vec()).unwrap();
+    assert_eq!(sets["result"]["imported"], 2);
+    let before = identity(&editor);
+    for tool in ["doc_export_layers", "doc_export_data_sets"] {
+        let export = |format: &str| json!({"revision":sets["revision"],"name":tool,"arguments":{"dir":"/workspace/Output","format":format}});
+        assert!(editor.export_linked_files(id, None, export("psd")).is_err());
+        let (receipt, bytes) = editor.export_linked_files(id, None, export("png")).unwrap();
+        let mut rest = &bytes[..];
+        let sizes = receipt["lengths"].as_array().unwrap();
+        assert!(sizes.len() >= 2);
+        assert_eq!(receipt["result"]["files"].as_array().unwrap().len(), sizes.len());
+        for len in sizes {
+            let (part, next) = rest.split_at(len.as_u64().unwrap() as usize);
+            assert!(part.starts_with(b"\x89PNG\r\n\x1a\n"));
+            rest = next;
+        }
+        assert!(rest.is_empty());
+        assert_eq!(identity(&editor), before);
+    }
+}
+
+#[test]
+fn linked_job_cancellation_is_scoped_to_the_started_placement_and_never_cancels_a_persons_job() {
+    let mut editor = app();
+    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
+    editor.session.set_cooperative_jobs(true);
+    let state = editor.account_project_state().unwrap();
+    let id = state.document;
+    let revision = state.revision.to_string();
+    let request = |name: &str, args: serde_json::Value| json!({"name":name,"revision":revision,"arguments":args});
+    let (_, png) = editor.capture_account_png(id, None, &json!({"revision":revision})).unwrap();
+    let start = request("command_run", json!({"id":"file.placeEmbedded","wait":false,"params":{"path":"/workspace/Place.png","scale":50}}));
+    let reply = editor.import_linked_file(id, None, start, png.clone()).unwrap();
+    let own = reply["result"]["job"].as_u64().unwrap();
+    let status = editor.execute_linked_tool(id, None, request("jobs_list", json!({}))).unwrap();
+    assert_eq!(status["result"]["jobs"][0]["id"], own);
+    assert_eq!(status["result"]["jobs"][0]["state"], "running");
+    let cancel = |job: u64| request("jobs_cancel", json!({"job":job}));
+    assert!(editor.execute_linked_tool(id, None, request("jobs_cancel", json!({}))).is_err());
+    assert!(editor.execute_linked_tool(id, None, cancel(own + 1)).is_err());
+    assert!(editor.execute_linked_tool(id, None, request("command_run", json!({"id":"layer.new.layer"}))).is_err());
+    let stopped = editor.execute_linked_tool(id, None, cancel(own)).unwrap();
+    assert_eq!(stopped["result"]["cancelled"], 1);
+    for _ in 0..64 {
+        if !editor.session.has_jobs() {
+            break;
+        }
+        editor.session.poll_jobs();
+    }
+    assert!(!editor.session.has_jobs());
+    assert_eq!(identity(&editor).2, state.revision);
+    let photocraft_engine::jobs::Started::Job(other) = editor.session.start_place_bytes("Human.png", png, None, json!({})).unwrap() else {
+        panic!("expected cooperative placement")
+    };
+    assert!(editor.execute_linked_tool(id, None, cancel(other.0)).is_err());
+    assert!(editor.session.job(other).is_some());
+    for _ in 0..10000 {
+        if !editor.session.has_jobs() {
+            break;
+        }
+        editor.session.poll_jobs();
+    }
+    assert!(!editor.session.has_jobs());
+    assert_ne!(identity(&editor).2, state.revision);
+}
+
+#[test]
+fn linked_close_only_reviews_a_clean_saved_project_and_never_drops_the_document() {
+    let original = app();
+    let data = photocraft_format::save_to_bytes(&original.session.active().unwrap().doc, &Default::default()).unwrap();
+    let mut editor = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
+    let path = "Pictures/Safe.pcraft";
+    editor.start_account_document(Some((path, &data)), None).unwrap();
+    let id = editor.account_project_state().unwrap().document;
+    let close = |rev: u64| json!({"name":"doc_close","arguments":{"index":0},"revision":rev.to_string()});
+    let first = close(identity(&editor).2);
+    let ready = editor.execute_linked_tool(id, Some(path), first.clone()).unwrap();
+    assert_eq!(ready["result"]["readyToClose"], true);
+    editor.run("layer.new.layer", json!({"name":"Unsaved"})).unwrap();
+    assert!(editor.execute_linked_tool(id, Some(path), first).is_err());
+    assert!(editor.execute_linked_tool(id, Some(path), close(identity(&editor).2)).is_err());
+    assert!(editor.session.active().unwrap().is_dirty());
+}

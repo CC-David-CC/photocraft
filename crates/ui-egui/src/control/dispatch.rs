@@ -1594,10 +1594,75 @@ fn parse_pointer_event(i: usize, e: &Value) -> std::result::Result<PointerStep, 
 
 // ---- the application: open, save, quit ----
 
+// These checks and the operation share the same UI pass. A separate "inspect"
+// followed by "close" over the bridge could discard an intervening human edit.
+fn document_action(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Result<Value, String> {
+    let select = method == "app.selectDocument";
+    let command = if select { "document.activate" } else { "file.close" };
+    if !crate::menus::allows(app, &CommandRef::new(command))
+        || app.account_edit_in_progress(true)
+        || app.saving()
+        || app.file_dialog_open()
+        || app.discard.is_some()
+        || !app.session.jobs().is_empty()
+    {
+        return Err("Finish the active PhotoCraft operation before switching documents.".into());
+    }
+    let Some(obj) = p.as_object().filter(|obj| obj.keys().all(|k| k == "index")) else { return Err("Expected a document index.".into()) };
+    let index = match obj.get("index") {
+        Some(n) => n.as_u64().and_then(|i| usize::try_from(i).ok()),
+        None if !select => app.session.active_index(),
+        _ => None,
+    }
+    .ok_or("Expected a document index.")?;
+    let tab = app.session.documents().get(index).ok_or("No document at that index.")?;
+    if select {
+        app.run(command, json!({"document":index}))?;
+        app.jobs.focus = None;
+        app.ui.chrome.home = None;
+    } else {
+        if app.session.active_index() != Some(index) || tab.is_dirty() || tab.path.is_none() {
+            return Err("Only the active saved document can be closed. Save any changes first.".into());
+        }
+        let previous = tab.doc.id;
+        crate::menus::invoke(app, ctx, command, json!({}))?;
+        if app.session.documents().iter().any(|d| d.doc.id == previous) {
+            return Err("The document is still open. Check PhotoCraft.".into());
+        }
+    }
+    ctx.request_repaint();
+    Ok(photocraft_engine::inspect::session(&app.session))
+}
+
+// Match the headless CPU compositor and avoid including window contents, panels,
+// or transient prompts in a request for the flattened document.
+fn document_preview(app: &PhotocraftApp, p: &Value) -> Result<Value, String> {
+    use base64::Engine as _;
+    if !p.as_object().is_some_and(|obj| obj.len() == 1) {
+        return Err("Expected maxSide.".into());
+    }
+    let side = u64_param(p, "maxSide").filter(|v| *v <= 2048).ok_or("Use a preview size up to 2048.")? as u32;
+    let doc = &app.session.active().ok_or("No active document.")?.doc;
+    let side = if side == 0 { doc.size.width.max(doc.size.height) } else { side };
+    if side > 2048 {
+        return Err("Request a smaller preview.".into());
+    }
+    let pixels = photocraft_compose::thumbnail(doc, side.max(1));
+    let image = photocraft_codecs::Image::from_u8(pixels.width, pixels.height, photocraft_codecs::ChannelLayout::Rgba, pixels.pixels)
+        .map_err(|error| error.to_string())?;
+    let bytes = photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &Default::default()).map_err(|error| error.to_string())?;
+    if bytes.len() > 5 << 20 {
+        return Err("Request a smaller preview.".into());
+    }
+    Ok(json!({"mimeType":"image/png","base64":base64::engine::general_purpose::STANDARD.encode(bytes)}))
+}
+
 /// The application-level control methods: open, save and quit.
 fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRequest) -> Option<Reply> {
     let p = &req.params;
     Some(match req.method.as_str() {
+        "app.preview" => Reply::from_result(document_preview(app, p)),
+        "app.selectDocument" | "app.closeDocument" => Reply::from_result(document_action(app, ctx, &req.method, p)),
         "app.open" => match str_param(p, "path") {
             Some(path) => match p.get("approveHighMemory") {
                 None | Some(Value::Null) => app_open(app, path, false),

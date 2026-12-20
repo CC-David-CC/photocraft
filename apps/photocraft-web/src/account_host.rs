@@ -205,11 +205,18 @@ struct SaveCaptureRequest {
     project: RecoveryRequest,
     path: String,
     session_save: bool,
+    linked: bool,
 }
 
 impl SaveCaptureRequest {
     fn result_packet(&self) -> Result<Object, String> {
-        let message = packet(if self.session_save { "photocraft:account-session-save-result" } else { "photocraft:account-autosave-result" })?;
+        let message = packet(if self.linked {
+            "photocraft:account-operation-result"
+        } else if self.session_save {
+            "photocraft:account-session-save-result"
+        } else {
+            "photocraft:account-autosave-result"
+        })?;
         put(&message, "requestId", self.project.id.as_str())?;
         put(&message, "reviewedRevision", self.project.revision.to_string())?;
         Ok(message)
@@ -235,7 +242,15 @@ struct CloseRequest {
     started: bool,
 }
 
+struct Screen {
+    frame: std::sync::mpsc::Receiver<std::sync::Arc<egui::ColorImage>>,
+    deadline_ms: f64,
+}
+
 struct OperationRequest {
+    source: Option<ArrayBuffer>,
+    screen: Option<Screen>,
+    pointer: Option<(serde_json::Value, f64)>,
     id: String,
     document: DocId,
     path: Option<String>,
@@ -248,11 +263,42 @@ impl OperationRequest {
     fn read(data: &JsValue) -> Option<Self> {
         let path = field(data, "path")?;
         let path = if path.is_null() { None } else { Some(path.as_string().filter(|path| path.len() <= 2048)?) };
-        let command = text(data, "command")
-            .filter(|value| matches!(value.as_str(), "document.inspect" | "layer.rename" | "image.flip_horizontal" | "document.export_png"))?;
-        let encoded_args = text(data, "args").filter(|value| value.len() <= 2048)?;
+        let command = text(data, "command").filter(|value| {
+            matches!(
+                value.as_str(),
+                "document.inspect"
+                    | "layer.rename"
+                    | "image.flip_horizontal"
+                    | "document.export_png"
+                    | "mcp.call"
+                    | "mcp.save"
+                    | "mcp.screen"
+                    | "mcp.import"
+                    | "mcp.export"
+            )
+        })?;
+        let limit = if command.starts_with("mcp.") { 16 * 1024 } else { 2048 };
+        let encoded_args = text(data, "args").filter(|value| value.len() <= limit)?;
         let args = serde_json::from_str(&encoded_args).ok()?;
-        Some(Self { id: request_id(data)?, document: DocId(text(data, "documentId")?.parse().ok()?), path, command, encoded_args, args })
+        let input = field(data, "source")?;
+        let source = if command == "mcp.import" {
+            input.dyn_into::<ArrayBuffer>().ok().filter(|buffer| (1..=16 * 1024 * 1024).contains(&buffer.byte_length())).map(Some)?
+        } else if input.is_undefined() {
+            None
+        } else {
+            return None;
+        };
+        Some(Self {
+            source,
+            screen: None,
+            pointer: None,
+            id: request_id(data)?,
+            document: DocId(text(data, "documentId")?.parse().ok()?),
+            path,
+            command,
+            encoded_args,
+            args,
+        })
     }
 
     // The same-origin host holds the one-use approval only while this request
@@ -265,6 +311,9 @@ impl OperationRequest {
         put(&request, "path", self.path.as_deref().map_or(JsValue::NULL, JsValue::from_str))?;
         put(&request, "command", self.command.as_str())?;
         put(&request, "args", self.encoded_args.as_str())?;
+        if let Some(bytes) = &self.source {
+            put(&request, "source", bytes.clone())?;
+        }
         let allowed = field(window.as_ref(), "__webosPhotoCommit")
             .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
             .and_then(|gate| gate.call1(window.as_ref(), request.as_ref()).ok())
@@ -394,7 +443,7 @@ impl AccountHost {
                         && let Some(path) = text(&data, "path").filter(|path| !path.is_empty() && path.len() <= 2048)
                     {
                         let session_save = kind.as_deref() == Some("photocraft:account-session-save");
-                        inbox.save_capture = Some(SaveCaptureRequest { project, path, session_save });
+                        inbox.save_capture = Some(SaveCaptureRequest { project, path, session_save, linked: false });
                         wake.request_repaint();
                     }
                     return;
@@ -670,8 +719,61 @@ impl AccountHost {
         self.parent.send(&message, &transfer)
     }
 
+    // Use the ordinary writer and receipt. No separate JS serialization of a
+    // native project. A successful capture sends the operation result directly.
+    fn capture_linked_save(&self, app: &mut PhotocraftApp, op: &OperationRequest) -> Result<(), String> {
+        let revision = op.args["revision"].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or("Missing revision")?;
+        let destination = op.args["destination"].as_str().ok_or("Missing destination")?;
+        let project = RecoveryRequest { id: op.id.clone(), document: op.document, revision };
+        self.exchange.borrow_mut().dispatching_capture = Some(SaveCaptureRequest { project, path: destination.into(), session_save: true, linked: true });
+        let outcome = app.begin_linked_save(op.document, op.path.as_deref(), revision, destination);
+        let mut inbox = self.exchange.borrow_mut();
+        inbox.dispatching_capture = None;
+        outcome?;
+        if inbox.pending.is_none() {
+            return Err("PhotoCraft did not capture this canvas.".into());
+        }
+        Ok(())
+    }
+
+    // Capture this eframe viewport only. Never touch the surrounding desktop.
+    // Keep the same operation in the single-slot inbox while the GPU responds.
+    fn capture_screen(&self, app: &PhotocraftApp, op: &mut OperationRequest) -> Result<Option<(serde_json::Value, Vec<u8>)>, String> {
+        app.verify_linked_canvas(op.document, op.path.as_deref(), &op.args)?;
+        let ctx = app.ctx();
+        let now = js_sys::Date::now();
+        if let Some(screen) = &op.screen {
+            if now >= screen.deadline_ms {
+                return Err("The PhotoCraft renderer timed out.".into());
+            }
+            match screen.frame.try_recv() {
+                Ok(image) => {
+                    let [width, height] = image.size;
+                    if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 16 * 1024 * 1024 {
+                        return Err("Reduce the PhotoCraft window size before capturing it.".into());
+                    }
+                    let bytes = image.pixels.iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+                    let info = serde_json::json!({"revision": op.args["revision"], "width":width, "height":height, "format":"rgba8"});
+                    return Ok(Some((info, bytes)));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => return Err("PhotoCraft could not capture this window.".into()),
+            }
+        } else {
+            let (send, frame) = std::sync::mpsc::channel();
+            let repaint = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = send.send(image);
+                repaint.request_repaint();
+            });
+            op.screen = Some(Screen { frame, deadline_ms: now + 8000.0 });
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        Ok(None)
+    }
+
     pub fn apply_operation(&self, app: &mut PhotocraftApp, browser_work_pending: bool) -> Result<(), String> {
-        let (op, pending) = {
+        let (mut op, pending) = {
             let mut inbox = self.exchange.borrow_mut();
             let Some(op) = inbox.operation.take() else { return Ok(()) };
             let pending = inbox.close.is_some()
@@ -688,11 +790,62 @@ impl AccountHost {
                 || !inbox.session_commands.is_empty();
             (op, pending)
         };
-        let canvas = matches!(op.command.as_str(), "image.flip_horizontal" | "document.export_png");
+        let canvas = matches!(
+            op.command.as_str(),
+            "image.flip_horizontal" | "document.export_png" | "mcp.call" | "mcp.save" | "mcp.screen" | "mcp.import" | "mcp.export"
+        );
         let result = if (browser_work_pending && op.command != "document.inspect") || (canvas && pending) {
             Err("Finish the active PhotoCraft browser operation first".into())
-        } else if canvas && let Err(error) = op.admit_canvas(&self.window, &self.parent.generation) {
+        } else if canvas
+            && op.screen.is_none()
+            && op.pointer.is_none()
+            && let Err(error) = op.admit_canvas(&self.window, &self.parent.generation)
+        {
             Err(error)
+        } else if op.command == "mcp.screen" {
+            match self.capture_screen(app, &mut op) {
+                Ok(None) => {
+                    self.exchange.borrow_mut().operation = Some(op);
+                    return Ok(());
+                }
+                Ok(Some((info, bytes))) => Ok((info, Some(bytes))),
+                Err(error) => Err(error),
+            }
+        } else if op.command == "mcp.save" {
+            match self.capture_linked_save(app, &op) {
+                Ok(()) => return Ok(()),
+                Err(reason) => Err(reason),
+            }
+        } else if op.command == "mcp.import" {
+            let input = op.source.as_ref().ok_or("Missing PhotoCraft input")?;
+            app.import_linked_file(op.document, op.path.as_deref(), op.args, Uint8Array::new(input).to_vec()).map(|info| (info, None))
+        } else if op.command == "mcp.export" {
+            app.export_linked_files(op.document, op.path.as_deref(), op.args).map(|(info, bytes)| (info, Some(bytes)))
+        } else if op.command == "mcp.call" {
+            // Injection is asynchronous. Wait for the tool host to consume the
+            // entire gesture and report its final revision exactly once.
+            if let Some((before, deadline)) = &op.pointer {
+                if js_sys::Date::now() >= *deadline {
+                    Err("PhotoCraft could not confirm the stroke. Check the image before continuing.".into())
+                } else if app.linked_pointer_idle() {
+                    app.finish_linked_pointer(op.document, op.path.as_deref(), before).map(|info| (info, None))
+                } else {
+                    app.ctx().request_repaint();
+                    self.exchange.borrow_mut().operation = Some(op);
+                    return Ok(());
+                }
+            } else {
+                let pointer = op.args["name"] == "ui_pointer";
+                let reply = app.execute_linked_tool(op.document, op.path.as_deref(), std::mem::take(&mut op.args));
+                match reply {
+                    Ok(info) if pointer => {
+                        op.pointer = Some((info, js_sys::Date::now() + 8000.0));
+                        self.exchange.borrow_mut().operation = Some(op);
+                        return Ok(());
+                    }
+                    other => other.map(|info| (info, None)),
+                }
+            }
         } else if op.command == "document.export_png" {
             app.capture_account_png(op.document, op.path.as_deref(), &op.args).map(|(info, bytes)| (info, Some(bytes)))
         } else {
@@ -701,6 +854,11 @@ impl AccountHost {
         let message = packet("photocraft:account-operation-result")?;
         put(&message, "requestId", op.id)?;
         put(&message, "documentId", op.document.0.to_string())?;
+        if matches!(op.command.as_str(), "mcp.call" | "mcp.import") {
+            let state = Object::new();
+            project_fields(&state, browser_project_state(app, browser_work_pending))?;
+            put(&message, "projectState", state)?;
+        }
         let transfer = Array::new();
         match result {
             Ok((value, bytes)) => {
