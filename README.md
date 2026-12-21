@@ -227,7 +227,7 @@ PhotoCraft's PSD support is a standalone crate written from Adobe's public speci
 
 ## Built for agents
 
-[PhotoCraft in WebOS and browser QCodex 0.179](docs/browser-qcodex-179.md) covers the shared canvas, PNG copies, the 27 browser tools in review and graphics tests.
+[PhotoCraft in WebOS and browser QCodex 0.179](docs/browser-qcodex-179.md) covers the shared canvas, 27 browser tools and the signed PNG and layered project checks.
 
 Every menu item, tool and dialog runs a command from one registry of 500+ commands. The UI, the CLI, the JSON control channel and the MCP server all call the same commands, so anything you can click, a script or an AI agent can do too.
 

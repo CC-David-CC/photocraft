@@ -1,6 +1,21 @@
 # PhotoCraft in WebOS and browser QCodex 0.179
 
-**20 December 2026 · Isolated review.** The signed browser on ksu.codes offered 28 app functions in release `e0108600`. PhotoCraft’s 27 functions appear only in the wider 274-function review. The steps below describe that build.
+**21 December 2026 · Available on [ksu.codes](https://ksu.codes/).** Name PhotoCraft in your request. Browser QCodex offers 27 PhotoCraft functions, including 26 names from the app registry and a separate PNG copy operation. The signed runs used ARM64 QCodex 0.179.0 and Qwen4 on R730.
+
+## What persisted in Files
+
+| Signed request | Result after closing and reopening | Requests | CC | Seconds |
+| --- | --- | ---: | ---: | ---: |
+| Mirror a PNG on viewer `7780806335e7` | All 6,144 pixels were mirrored. The original stayed byte-identical. | 3 | 9,699 | 131 |
+| Make a 96 × 64 canvas and add a layer on viewer `68b3a3382c01` | The `.pcraft` project retained Background and Cobalt. Its composite matched the exported PNG pixel for pixel. | 8 | 11,225 | 217 |
+
+Both fresh browser checks used zero model requests. The copy run needed a correction to the test’s close-dialog check after the file had already been saved. We verified the same saved file without requesting another copy. Times cover the model turn and include waiting between calls. Usage varies by request.
+
+An earlier attempt to start a canvas failed while requesting a WebGPU device. No save was confirmed. The [browser host](https://github.com/CC-David-CC/WebOS/blob/e83bc3cb1c8773a1fab2549524a351f76ed7b6c9/assembly/viewer/craft-account-native.mjs) now tries WebGL2 once for that failure before the editor opens its document. It leaves a running session alone. An isolated browser test forced the failure. The signed test separately verified the saved result.
+
+Try this with unused names.
+
+> In PhotoCraft create a white 96 by 64 canvas. Add a layer named Cobalt. Export /workspace/Documents/Proof.png and save the editable project as /workspace/Documents/Proof.pcraft. Tell me which files were confirmed.
 
 ## Mirror a picture and keep the layers
 
@@ -43,4 +58,4 @@ Use `doc_inspect` before edits. Document index 0 is the linked canvas. `control_
 
 [Optimized Chromium checks](../webos/README.md#browser-graphics-checks-on-20-december-2026) exercised all 27 functions at 1320 px and 390 px touch emulation on Intel UHD 620, NVIDIA GTX 1060 and SwiftShader software rendering. Independent checks covered project contents, PNG pixels, exported layers and data sets. A manual stroke and an agent edit both survived a save and reopen. Replacing the target with identical bytes blocked a stale write and preserved the draft.
 
-These checks used a scripted provider and simulated storage. Signed ARM64 model behavior, live persistence and billing, physical phones and optional CJK fonts remain unverified.
+The wider 27-function checks used a scripted provider and simulated storage. The signed examples above cover a subset. Physical phones, optional CJK fonts and delivery of image results to the text-only R730 route were outside the signed tests.
