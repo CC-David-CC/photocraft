@@ -1,0 +1,389 @@
+diff --git a/apps/files b/apps/files
+index cf52f34d7a8abe75522a5d250cfb65331553e2df..949fccf1db467be8519aab0851c623207bee9e4d 160000
+--- a/apps/files
++++ b/apps/files
+@@ -1 +1 @@
+-Subproject commit cf52f34d7a8abe75522a5d250cfb65331553e2df
++Subproject commit 949fccf1db467be8519aab0851c623207bee9e4d
+diff --git a/apps/photocraft b/apps/photocraft
+index 7407cb77e994db2aa4f7f9e09d28eab0d861fd88..f9787b4cc7707274cfad0e032954cff247af848f 160000
+--- a/apps/photocraft
++++ b/apps/photocraft
+@@ -1 +1 @@
+-Subproject commit 7407cb77e994db2aa4f7f9e09d28eab0d861fd88
++Subproject commit f9787b4cc7707274cfad0e032954cff247af848f
+diff --git a/assembly/viewer/craft-account-app.mjs b/assembly/viewer/craft-account-app.mjs
+index aacf36bdb5a8fa503dc75b3aae8b3caacd7076f0..9d6c854ead2f6cbfa648451c9d146cc0c6f49965 100644
+--- a/assembly/viewer/craft-account-app.mjs
++++ b/assembly/viewer/craft-account-app.mjs
+@@ -187,6 +187,22 @@ export function mountCraftAccount(host, {app, name, extension, recovery, deviceI
+     }
+   });
+ 
++  function notifyFolder(path) {
++    if (!guest && valid() &&
++        host.w.ownerSub === context.owner) {
++      const directory = path.split('/').slice(0,-1).join('/');
++      for (const other of host.desktop.windows ?? []) {
++        if (other.app !== 'files' || (other.ownerSub && other.ownerSub !== context.owner)) continue;
++        const node = host.desktop.root?.querySelector('[data-window="' + other.id + '"]');
++        // Desktop tracks the active Files session on the rendered node.
++        if ((node?.fileOwner ?? other.ownerSub) !== context.owner) continue;
++        node?.appView?.element?.dispatchEvent(new CustomEvent('webos-account-folder-changed', {
++          detail:{directory,owner:context.owner}
++        }));
++      }
++    }
++  }
++
+   async function save(packet, automatic = false) {
+     if (!loaded || !valid()) return {error:Error(`The ${name} account editor is closed.`)};
+     message(guest ? 'Saving in this tab…' : 'Saving to your account…');
+@@ -198,19 +214,8 @@ export function mountCraftAccount(host, {app, name, extension, recovery, deviceI
+       bind(binding);
+       // Only a confirmed native save can refresh the folder. Opening or
+       // restoring a part also calls bind(), without changing Files.
+-      if ((app === 'solidcraft' || app === 'cadcraft') && !guest && valid() && binding.acceptedRevision &&
+-          host.w.ownerSub === context.owner) {
+-        const directory = binding.path.split('/').slice(0,-1).join('/');
+-        for (const other of host.desktop.windows) {
+-          if (other.app !== 'files' || (other.ownerSub && other.ownerSub !== context.owner)) continue;
+-          const node = host.desktop.root?.querySelector('[data-window="' + other.id + '"]');
+-          // Desktop tracks the active Files session on the rendered node.
+-          if ((node?.fileOwner ?? other.ownerSub) !== context.owner) continue;
+-          node?.appView?.element?.dispatchEvent(new CustomEvent('webos-account-folder-changed', {
+-            detail:{directory,owner:context.owner}
+-          }));
+-        }
+-      }
++      if (['solidcraft','cadcraft','photocraft'].includes(app) && binding.acceptedRevision)
++        notifyFolder(binding.path);
+       message(guest ? `Saved in this tab: ${binding.path}` : '');
+       drafts.schedule();
+       if (!automatic) autosave.confirmed();
+@@ -525,13 +530,13 @@ export function mountCraftAccount(host, {app, name, extension, recovery, deviceI
+     if (connectEditor && !guest && host.commands && host.connectCraft) {
+       // A manually opened blank part has no file binding to supply its owner.
+       // Bind only the verified active account, never retarget an existing one.
+-      if (app === 'solidcraft') {
++      if (app === 'solidcraft' || app === 'photocraft') {
+         if (host.w.ownerSub != null && host.w.ownerSub !== context.owner)
+-          throw new DOMException('The SolidCraft account changed.', 'AbortError');
++          throw new DOMException('The ' + name + ' account changed.', 'AbortError');
+         host.w.ownerSub = context.owner;
+       }
+       const editorId = instanceId ?? crypto.randomUUID();
+-      editor = connectEditor({host, context, storage, native, frame, element, appBar, accountSession, signal:abort.signal,
++      editor = connectEditor({host, context, storage, native, notifyFolder, frame, element, appBar, accountSession, signal:abort.signal,
+         save:packet => save(packet),
+         identity:() => ({ownerId:context.owner, workspaceId:String(host.w.workspace),
+           instanceId:editorId, sessionId:session.public.sid}),
+diff --git a/assembly/viewer/craft-account-native.mjs b/assembly/viewer/craft-account-native.mjs
+index fd8fb0789c001be2b05961213abe2dd7aa9334d5..a776219bd5841cc31801700ab947d98f5d438c6b 100644
+--- a/assembly/viewer/craft-account-native.mjs
++++ b/assembly/viewer/craft-account-native.mjs
+@@ -149,6 +149,45 @@ export function connectCraftAccount(frame, {app, name, url, signal, originalStor
+     return result;
+   }
+ 
++  // A native frame redeems this exact packet once in its renderer. Queued
++  // work cannot move to a different frame, revision or account operation.
++  async function sendArtwork(body, authorize) {
++    check();
++    const gateKey = app === 'vectorcraft' ? '__webosVectorCommit' : '__webosPhotoCommit';
++    const target = frame.contentWindow;
++    if (typeof authorize !== 'function' || gateKey in target)
++      throw Error('This artwork is not ready for editing.');
++    const {requestId,documentId} = body;
++    let spent = false, admitted = false;
++    const expires = performance.now() + 25_000;
++    const gate = data => {
++      if (spent || performance.now() >= expires || data?.generation !== generation ||
++          Object.keys(body).some(key => key !== 'source' && data[key] !== body[key])) return false;
++      if (body.source) {
++        // postMessage clones the input into a different realm. Only redeem
++        // the checked snapshot, including its bytes, once in that frame.
++        if (!data.source || data.source.byteLength !== body.source.byteLength) return false;
++        const actual = new Uint8Array(data.source), expected = new Uint8Array(body.source);
++        if (actual.length !== expected.length) return false;
++        for (let i=0; i<actual.length; i++) if (actual[i] !== expected[i]) return false;
++      } else if (data.source !== undefined) return false;
++      spent = true;
++      check();
++      authorize();
++      admitted = true;
++      return true;
++    };
++    Object.defineProperty(target,gateKey,{configurable:true,value:gate});
++    try {
++      const packet = await exchange('operation',body,[],'operation-result',
++        data => data.requestId === requestId && data.documentId === documentId,30_000,false);
++      if (!admitted) throw Error(name + ' did not admit this operation.');
++      return packet;
++    } finally {
++      if (target[gateKey] === gate) delete target[gateKey];
++    }
++  }
++
+   async function captureSave(kind, {documentId, revision, path}) {
+     const requestId = desktop.crypto.randomUUID();
+     const result = await exchange(kind, {requestId, documentId, revision, path}, [], kind+'-result',
+@@ -200,50 +239,40 @@ export function connectCraftAccount(frame, {app, name, url, signal, originalStor
+     // the terminal while the renderer is about to commit, after its inbox wait.
+     async artworkOperation({documentId, revision, command}, authorize) {
+       const vector = app === 'vectorcraft';
+-      const gateKey = vector ? '__webosVectorCommit' : '__webosPhotoCommit';
+       const flip = vector ? 'artwork.flip_horizontal' : 'image.flip_horizontal';
+       const encode = vector ? 'document.export_svg' : 'document.export_png';
+-      check();
+-      const target = frame.contentWindow;
+-      if ((!vector && app !== 'photocraft') || typeof authorize !== 'function' || gateKey in target ||
+-          ![flip,encode].includes(command)) {
++      if ((!vector && app !== 'photocraft') || ![flip,encode].includes(command))
+         throw Error('This artwork is not ready for editing.');
+-      }
+       const requestId = desktop.crypto.randomUUID();
+-      const body = {requestId, documentId, path:null, command, args:JSON.stringify({revision})};
+-      let used = false;
+-      const expires = performance.now() + 25_000;
+-      const gate = data => {
+-        if (used || performance.now() >= expires || data?.generation !== generation ||
+-            Object.keys(body).some(key => data[key] !== body[key])) return false;
+-        used = true;
+-        check();
+-        authorize();
+-        return true;
+-      };
+-      Object.defineProperty(target, gateKey, {configurable:true, value:gate});
+-      try {
+-        const packet = await exchange('operation', body, [], 'operation-result',
+-          data => data.requestId === requestId && data.documentId === documentId,30_000,false);
+-        if (!used || (vector && packet.ok !== true) || typeof packet.result !== 'string' || packet.message !== undefined) {
+-          throw Error(name + ' could not confirm the operation.');
+-        }
+-        authorize();
+-        const result = JSON.parse(packet.result);
+-        if (!/^(0|[1-9][0-9]{0,19})$/.test(result.revision) || typeof result.revision !== 'string' ||
+-            ![result.width,result.height].every(n=>Number.isInteger(n) && n>0 && n<=4096) ||
+-            result.width*result.height > 4194304 || (command === encode
+-              ? result.revision !== revision || !(packet.bytes instanceof ArrayBuffer)
+-              : result.revision === revision || packet.bytes !== undefined)) {
+-          throw Error('The artwork or its revision changed. Check the copy.');
+-        }
+-        if (vector && (!Number.isInteger(result.objects) || result.objects<1 || result.objects>128))
+-          throw Error('Check the vector object count.');
+-        return {revision:result.revision,width:result.width,height:result.height,
+-          ...(vector && {objects:result.objects}),bytes:packet.bytes};
+-      } finally {
+-        if (target[gateKey] === gate) delete target[gateKey];
++      const packet = await sendArtwork({requestId,documentId,path:null,command,args:JSON.stringify({revision})},authorize);
++      if ((vector && packet.ok !== true) || typeof packet.result !== 'string' || packet.message !== undefined) {
++        throw Error(name + ' could not confirm the operation.');
++      }
++      authorize();
++      const result = JSON.parse(packet.result);
++      if (!/^(0|[1-9][0-9]{0,19})$/.test(result.revision) || typeof result.revision !== 'string' ||
++          ![result.width,result.height].every(n=>Number.isInteger(n) && n>0 && n<=4096) ||
++          result.width*result.height > 4194304 || (command === encode
++            ? result.revision !== revision || !(packet.bytes instanceof ArrayBuffer)
++            : result.revision === revision || packet.bytes !== undefined)) {
++        throw Error('The artwork or its revision changed. Check the copy.');
+       }
++      if (vector && (!Number.isInteger(result.objects) || result.objects<1 || result.objects>128))
++        throw Error('Check the vector object count.');
++      return {revision:result.revision,width:result.width,height:result.height,
++        ...(vector && {objects:result.objects}),bytes:packet.bytes};
++    },
++    async photoTool({documentId,path,command,args,source}, authorize) {
++      if (app !== 'photocraft' || !['mcp.call','mcp.save','mcp.screen','mcp.import','mcp.export','document.export_png'].includes(command) ||
++          (command === 'mcp.import' ? !(source instanceof ArrayBuffer && source.byteLength > 0 && source.byteLength <= 16*1024*1024)
++                                  : source !== undefined) ||
++          typeof args !== 'string' || new TextEncoder().encode(args).length > 16384)
++        throw Error('Invalid PhotoCraft operation.');
++      const requestId = desktop.crypto.randomUUID();
++      const packet = await sendArtwork({requestId,documentId,path,command,args,...(source && {source})},authorize);
++      if ((command === 'mcp.call' || command === 'mcp.import') && packet.projectState)
++        onProjectState?.({...packet.projectState,generation});
++      return packet;
+     },
+     async liveDrawing({documentId, revision, path, command, args}, authorize) {
+       check();
+diff --git a/assembly/viewer/craft-chat.mjs b/assembly/viewer/craft-chat.mjs
+index 4c364a66a484a5adc91b3e968551c1df520f1b2c..7709868047b0e423f876ed812f6a91c8faf336a9 100644
+--- a/assembly/viewer/craft-chat.mjs
++++ b/assembly/viewer/craft-chat.mjs
+@@ -47,7 +47,7 @@ export function bindCraftChat({editor,view,host,context,valid,invocations,input,
+     return file;
+   }
+   // Only the mounted editor determines the scope of this private call.
+-  const saveTools={wordcraft:'save_document',gridcraft:'save_workbook',deckcraft:'save_presentation',pdfcraft:null,solidcraft:'save',cadcraft:'save',opencadstudio:'save'};
++  const saveTools={wordcraft:'save_document',gridcraft:'save_workbook',deckcraft:'save_presentation',pdfcraft:null,solidcraft:'save',photocraft:'doc_save',cadcraft:'save',opencadstudio:'save'};
+   const writerMethod=Object.hasOwn(saveTools,host.w.app)?host.w.app+'-mcp':null;
+   const saveTool=writerMethod&&saveTools[host.w.app];
+   let writer, adopting;
+@@ -167,7 +167,7 @@ export function bindCraftChat({editor,view,host,context,valid,invocations,input,
+       }
+       // Pass the individual operation lifetime through to cancellable Files
+       // requests. Cancelling a call does not close the shared editor.
+-      const result=writerMethod==='opencadstudio-mcp'?
++      const result=['opencadstudio-mcp','photocraft-mcp'].includes(writerMethod)?
+         await active.native.write(id,args,candidate,check,signal):
+         await active.native.write(id,args,candidate,check);
+       // The acknowledged save rotates the file token. Save As also retires
+diff --git a/assembly/viewer/photocraft-app.mjs b/assembly/viewer/photocraft-app.mjs
+index 90fff310ac08fd2505d3ef5d012d55d6b5fd6107..03d65147f4cee760904ad45d8c76af4c2fcd293c 100644
+--- a/assembly/viewer/photocraft-app.mjs
++++ b/assembly/viewer/photocraft-app.mjs
+@@ -1,3 +1,6 @@
++import {pngSize} from '../../apps/files/src/photo-copy.mjs';
++import {bindCraftChat} from './craft-chat.mjs';
++import {connectPhotoCraft} from '../../apps/photocraft/webos/chat-editor.mjs';
+ import {mountCraftAccount} from './craft-account-app.mjs';
+ import {createCraftRecovery} from './craft-account-recovery.mjs';
+ 
+@@ -5,5 +8,6 @@ const project = {app:'photocraft', name:'PhotoCraft', extension:'.pcraft'};
+ export const photoRecovery = createCraftRecovery(project);
+ 
+ export function mount(host) {
+-  return mountCraftAccount(host, {...project,recovery:photoRecovery,deviceImport:true});
++  return mountCraftAccount(host, {...project,recovery:photoRecovery,deviceImport:true,
++    connectEditor:options => connectPhotoCraft({...options,bindCraftChat,pngSize})});
+ }
+diff --git a/component-sources.json b/component-sources.json
+index e0d2ceeeeaf71ad5955e7e6088e7a185156b62d6..a6bf9217453c21b05ad4490e0a9c433dd4db6ce2 100644
+--- a/component-sources.json
++++ b/component-sources.json
+@@ -59,7 +59,7 @@
+     "apps/qcodex": {
+       "url": "https://github.com/CC-David-CC/webos-qcodex.git",
+       "objectFormat": "sha256",
+-      "commit": "d165bba2564499231ce445f161ff0333b7a122e8b640d55921dcea61d619e265"
++      "commit": "7e7930a8a67408019cac7e382bca3dd635e26a389939462b287569a4736b262b"
+     }
+   }
+ }
+diff --git a/docs/browser-qcodex-179-review.md b/docs/browser-qcodex-179-review.md
+index 49d37e85b91e6db269c8f6a2ce87c0bbdfa5b01b..cfdfaf158214b65487655827b97d18d0b01d7b77 100644
+--- a/docs/browser-qcodex-179-review.md
++++ b/docs/browser-qcodex-179-review.md
+@@ -420,6 +420,10 @@ package and relay. The standalone Files controls and other clients'
+ review dialogs retain their current behavior. A scripted provider
+ test does not verify live model selection or billing.
+ 
++## Linked PhotoCraft editor
++
++See [PhotoCraft account MCP](photocraft-account-mcp.md) for the native registry, paired browser and signed declarations, linked document operations and regression checks. The standalone copy path remains available in the same namespace.
++
+ ## PhotoCraft horizontal PNG copies
+ 
+ The browser registers `mcp__photocraft__flip_copy` with the signed relay.
+diff --git a/docs/photocraft-account-mcp.md b/docs/photocraft-account-mcp.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..89e12fe3e4e8e33ac5201985c42fae2d6c3e06c4
+--- /dev/null
++++ b/docs/photocraft-account-mcp.md
+@@ -0,0 +1,29 @@
++# PhotoCraft in browser QCodex
++
++The editor registers a single `mcp__photocraft` namespace. One example is `mcp__photocraft__doc_inspect`. The CLI supplies 20 headless and 21 window tools for the reviewed revisions, with 26 distinct native names. WebOS adds `flip_copy` for a separate PNG copy. All 27 appear in the linked account host. A prior host that supports only the copy operation can still declare that smaller group. The linked host refuses a missing or changed catalog.
++
++## Assemble matching inputs
++
++Build the native CLI and the editor from the pinned PhotoCraft checkout. Follow [the PhotoCraft packaging steps](../apps/photocraft/webos/README.md). Set `PHOTOCRAFT_WEB_MCP_CLI` for the web package, and include `mcp-tools.json` in the component receipt with its exact byte count and SHA-256. Keep the build receipt and the editor files together.
++
++Generate the two QCodex declarations once when the native catalog changes. Review their diffs and pin the resulting component. The normal viewer build verifies them without writing to the source tree.
++
++```sh
++python3 -IB apps/qcodex/tools/craft_catalog.py photocraft "$PHOTOCRAFT_SITE" \
++  apps/qcodex/server/photocraft_catalog.py --photo-browser apps/qcodex/photocraft-catalog.mjs
++python3 -IB apps/qcodex/tools/craft_catalog.py photocraft "$PHOTOCRAFT_SITE" \
++  apps/qcodex/server/photocraft_catalog.py --photo-browser apps/qcodex/photocraft-catalog.mjs --check
++```
++
++Supply `--photocraft-site` and the usual `--terminal account-home --qcodex-inputs` options to the viewer build. Keep the corresponding Desktop and Files pins. Install the matching Python catalog beside the signed relay. Never use a development WASM package as evidence of a release build. Preserve support for prior saved tool calls and matching results when changing the signed service.
++
++## Acceptance exercise
++
++1. Use a synthetic account, a small RGB PNG, a second PNG, a fresh destination, and a disposable layered project. Confirm the catalog digest and all 27 names in the guest declaration and signed relay.
++2. Link a single canvas. Inspect, draw a complete brush stroke and request both a visible editor screenshot and a clean rendered preview. Check the actual pixels.
++3. Undo at the keyboard. An edit using the old revision must fail. Inspect again, explicitly request redo and verify the pixels. The human and agent share history.
++4. Place the original PNG, replace it by layer ID, then undo and redo. Test cancellation on an in-flight placement owned by this link. A second link cannot cancel the first job.
++5. Import synthetic data sets, export layers and data sets, and reopen the saved project. Check actual output bytes, refusal of occupied destinations, the unchanged source image and the selection of the intended window. Verify dirty close refusal and ordinary clean close.
++6. Run `flip_copy` separately on an unlinked source. The original must be unchanged. Repeat the open and export checks with desktop QCodex in both native modes.
++
++Browser authority is narrower than desktop authority. A command name alone does not establish support for every desktop parameter or file format. Check the packaged schema, tool response, editor state and saved output together.
+diff --git a/platform/desktop b/platform/desktop
+index 079d2fd3b65734b9e9a8b32cc1d9b2173eb0fe23..70f7f2539145c8fe98cc2ee886844f5c10171c37 160000
+--- a/platform/desktop
++++ b/platform/desktop
+@@ -1 +1 @@
+-Subproject commit 079d2fd3b65734b9e9a8b32cc1d9b2173eb0fe23
++Subproject commit 70f7f2539145c8fe98cc2ee886844f5c10171c37
+diff --git a/scripts/build_viewer.mjs b/scripts/build_viewer.mjs
+index 06f633688bcbf62d87fd183bb3507dfa3acc7dca..21f9568a1f5a0585ddd5e3a063906ef0850e4936 100644
+--- a/scripts/build_viewer.mjs
++++ b/scripts/build_viewer.mjs
+@@ -125,6 +125,14 @@ if(photoSite){
+       throw Error('PhotoCraft repack must preserve compiled source inputs');
+     }
+   }
++  if(qcodexInputs) {
++    const catalog=receipt.files.filter(file=>file.path==='mcp-tools.json');
++    if(catalog.length!==1)throw Error('Package PhotoCraft with PHOTOCRAFT_WEB_MCP_CLI for qcodex');
++    const qcodex=path.join(root,'apps/qcodex');
++    execFileSync('python3',['-IB',path.join(qcodex,'tools/craft_catalog.py'),id,site,
++      path.join(qcodex,'server/photocraft_catalog.py'),'--photo-browser',
++      path.join(qcodex,'photocraft-catalog.mjs'),'--check']);
++  }
+   additionalEngines.push({id,site,receipt,receiptBytes});
+ }
+ for(const graphics of graphicsEngines) {
+diff --git a/tests/photocraft-native.test.mjs b/tests/photocraft-native.test.mjs
+index aca5c4a38a623e31108b14f9042fd7518ebc7307..5249c4eaf42baf2739e65b3a01276e98d0b22500 100644
+--- a/tests/photocraft-native.test.mjs
++++ b/tests/photocraft-native.test.mjs
+@@ -364,3 +364,44 @@ test('Saved opens expire at their configured deadline and a late startup cannot
+     assert.throws(()=>native.assertLive(),/did not confirm/);
+   }
+ });
++
++test('a PhotoCraft frame must redeem the exact byte snapshot once and cannot substitute a source', async t => {
++  const {native,receive,sent,frame} = fixture(t);
++  receive('ready');
++  await native.ready;
++  const source = Uint8Array.of(17,34,51).buffer;
++  let checks = 0;
++  const result = native.photoTool({documentId:'3',path:null,command:'mcp.import',args:'{}',source},()=>{checks++;});
++  const [body] = sent;
++  assert.notEqual(body.source,source);
++  const gate = frame.contentWindow.__webosPhotoCommit;
++  assert.equal(gate({...body,source:Uint8Array.of(17,34,52).buffer}),false);
++  assert.equal(gate({...body,args:'{"path":"other"}'}),false);
++  assert.equal(gate({...body,path:'Pictures/Other.pcraft'}),false);
++  assert.equal(gate({...body,documentId:'4'}),false);
++  assert.equal(checks,0);
++  assert.equal(gate(body),true);
++  assert.equal(gate(body),false);
++  assert.equal(checks,1);
++  receive('operation-result',{requestId:body.requestId,documentId:'3',result:'{"revision":"8"}'});
++  assert.equal((await result).result,'{"revision":"8"}');
++  assert.equal(frame.contentWindow.__webosPhotoCommit,undefined);
++});
++
++test('a rejected PhotoCraft authorization consumes the attempt and no later renderer receipt can revive it', async t => {
++  const {native,receive,sent,frame} = fixture(t);
++  receive('ready');
++  await native.ready;
++  let calls=0;
++  const result = native.photoTool({documentId:'4',path:null,command:'mcp.call',args:'{}'},()=>{
++    if (!calls++) throw Error('Stopped');
++  });
++  const [body] = sent;
++  const gate = frame.contentWindow.__webosPhotoCommit;
++  assert.throws(()=>gate(body),/Stopped/);
++  assert.equal(gate(body),false);
++  assert.equal(calls,1);
++  receive('operation-result',{requestId:body.requestId,documentId:'4',result:'{"revision":"8"}'});
++  await assert.rejects(result,/did not admit/);
++  assert.equal(frame.contentWindow.__webosPhotoCommit,undefined);
++});

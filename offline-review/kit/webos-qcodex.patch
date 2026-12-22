@@ -1,0 +1,849 @@
+diff --git a/apps-panel.mjs b/apps-panel.mjs
+index 4583a858b416f45b3ce1f5f49e6a2f6d9376457a80a1db0ce2763ad41e9d7418..e0e4c1321a2d7f0c12186d0c0fd5f79dde7ab6b9cba7fe59c27c15c5023c11d1 100644
+--- a/apps-panel.mjs
++++ b/apps-panel.mjs
+@@ -260,18 +260,19 @@ export function appsPanel(host,signal,{focus,hideCosts,documents}) {
+     if(selected)places.textContent=selected;
+     location.textContent=linked?linked.name+' · '+linked.path:paths?'Files':forecast||choices||selected?'Weather':'Checking desktop…';
+     location.title=linked?'Window '+linked.window+' · '+linked.path:'';
+-    const deck=linked?.app==='deckcraft',pdf=linked?.app==='pdfcraft',solid=linked?.app==='solidcraft',cad=linked?.app==='cadcraft',ocs=linked?.app==='opencadstudio';
++    const deck=linked?.app==='deckcraft',pdf=linked?.app==='pdfcraft',solid=linked?.app==='solidcraft',photo=linked?.app==='photocraft',cad=linked?.app==='cadcraft',ocs=linked?.app==='opencadstudio';
+     const editorName={wordcraft:'WordCraft',gridcraft:'GridCraft',deckcraft:'DeckCraft'}[linked?.app];
+-    view.title=ocs?'Show the linked OpenCADStudio drawing':cad?'Show the linked CADCraft drawing':solid?'Show the linked SolidCraft design':pdf?'Show the linked PDF':linked?.separateCursor&&editorName?'Show '+editorName+' and keep editing together':'Show the linked editor';
++    view.title=ocs?'Show the linked OpenCADStudio drawing':cad?'Show the linked CADCraft drawing':photo?'Show the linked PhotoCraft canvas':solid?'Show the linked SolidCraft design':pdf?'Show the linked PDF':linked?.separateCursor&&editorName?'Show '+editorName+' and keep editing together':'Show the linked editor';
+     activity.textContent=forecast?'Getting the forecast…':!linked&&choices?'':notice;
+     view.hidden=!linked;
+-    undo.hidden=redo.hidden=!linked||deck||solid||ocs;
+-    undo.disabled=redo.disabled=busy||deck||solid||ocs;
++    undo.hidden=redo.hidden=!linked||deck||solid||photo||ocs;
++    undo.disabled=redo.disabled=busy||deck||solid||photo||ocs;
+     undo.title=cad?'Undo a recent qcodex edit in this drawing':pdf?'Undo a qcodex edit in Separate mode or the latest PDF edit in Shared mode':'Undo the last change by you or qcodex';
+     redo.title=cad?'Redo a recent qcodex edit in this drawing':pdf?'Redo a qcodex edit in Separate mode or the latest PDF edit in Shared mode':'Redo the last change';
+     if(panel.hidden)return;
+     guidance.hidden=!linked;
+     const tip=ocs?'You share the drawing. Use Undo and Redo in OpenCADStudio. A confirmed qcodex save ends this link. ':cad?'You share the drawing. Undo your own edits in CADCraft. After saving through qcodex, reopen the drawing to continue. ':
++      photo?'You share the canvas and undo history. Previews can go to the model and saved chat. Saving a project through qcodex ends the link. ':
+       solid?'You share the view and history. Use Undo and Redo in SolidCraft. Saving through qcodex ends the link. ':
+       pdf?'You share the page view. PDF text and previews can go to the model and saved chat. Check Undo in PdfCraft for the history setting. ':
+       deck?'You and qcodex have separate cursors. Use Undo in DeckCraft to check the history setting. ':
+diff --git a/desktop.mjs b/desktop.mjs
+index 5af62739c772ac36496b5f7bf6e9c6f27b6f4886f9de85579ab43efdfb40f3e1..913a26c77e3f154ee01c97a32c3a2d4da2193835aa12fe296c99ac362e43f57e 100644
+--- a/desktop.mjs
++++ b/desktop.mjs
+@@ -3,10 +3,15 @@
+ const placeRule = 'Use the exact place text from the user as one safely quoted argument. Never add or infer a state, region or country. Do not guess. With only a city use webos weather "CITY". With an explicit region use webos weather "CITY, REGION". Replace these placeholders with the user’s own words. If no place was given, ask for one.';
+ const placeQuestion = 'Show the choices, ask which place the user means and end this turn. Wait for the user to select a full label before another lookup. No forecast has been returned yet.';
+ 
+-const instructions = (wordcraft,gridcraft,deckcraft,pdfcraft,solidcraft,audio,photo,vector,cad,studio) => [
++const instructions = (wordcraft,gridcraft,deckcraft,pdfcraft,solidcraft,audio,photo,vector,cad,studio,canvas) => [
+   'You are qcodex in the WebOS desktop. Use the available app tools first. Follow the tool descriptions. Use the webos shell command for other desktop operations.',
+   'In both chat and /goal, make the first forecast call with the discovered Weather tool in namespace mcp__weather, function forecast, argument city. It shows Weather itself. For example, “Will it rain in CITY tomorrow?” means call forecast with city set to the supplied CITY and read the matching daily entry. Skip shell commands, app discovery and separate launches for this task.',
+   ...(vector?['For an editable SVG mirror use mcp__vectorcraft, function flip_copy. Example: Flip /workspace/Pictures/Flag.svg horizontally and save as Mirror.svg means file="/workspace/Pictures/Flag.svg" and output="Mirror.svg". Simple drawings with solid rectangles only. Ask for both names. Never overwrite or retry automatically.']:[]),
++  ...(canvas?[
++    'Use mcp__photocraft in chat and /goal. For a blank image call doc_new. For a saved .pcraft use doc_open with the exact /workspace/ path or open it once in Files. Inspect the linked canvas with doc_inspect before editing and again after human input.',
++    'Use command_list for available command IDs and accountParameters. Call command_run or command_batch, then render_preview for a PNG preview. You share the canvas and its history. Only undo or redo on explicit request after a fresh inspection.',
++    'To save layers use doc_save. Choose a fresh /workspace/ .pcraft path for new projects or Save As. Omit path to update the linked file. A confirmed save ends the link. For a PNG copy use doc_export with a new /workspace/ path. Never retry an unconfirmed edit or write.'
++  ]:[]),
+   ...(photo?['For a horizontal PNG flip use mcp__photocraft, function flip_copy. Example: Flip /workspace/Pictures/Bird.png horizontally and save as Mirror.png means file="/workspace/Pictures/Bird.png" and output="Mirror.png". Ask for missing names or direction. Never overwrite or retry automatically. The PNG is a separate export. The editable project is unsaved.']:[]),
+   ...(audio?['For a short WAV or FLAC recording use mcp__files, function convert_audio. Example: convert /workspace/Audio/Meeting.wav to Meeting.flac with file="/workspace/Audio/Meeting.wav" and output="Meeting.flac". Ask for the exact path if unclear. Save once, report the verified copy and duration. On a name conflict ask for a new name. Never retry an uncertain write or use shell conversion.']:[]),
+   'For a saved document use namespace mcp__files, function open_document, argument file. “Show me NAME.docx” means call open_document with file set to NAME.docx. Substitute only the name or path supplied by the user.',
+@@ -112,7 +117,7 @@ export function desktopShell(exitId, initialModel, resumeId, appConfig=[]) {
+       ] : ['exec /bin/bash --noprofile --rcfile '+rc+' -i']),
+     ] : ['exec /bin/bash --noprofile --norc -i']),
+   ].join('\n'),'webos-start',[
+-    'developer_instructions = '+JSON.stringify(instructions(appConfig.includes('[mcp_servers.wordcraft]'),appConfig.includes('[mcp_servers.gridcraft]'),appConfig.includes('[mcp_servers.deckcraft]'),appConfig.includes('[mcp_servers.pdfcraft]'),appConfig.includes('[mcp_servers.solidcraft]'),appConfig.some(line=>line.startsWith('[mcp_servers.files.tools.convert_audio]')),appConfig.includes('[mcp_servers.photocraft]'),appConfig.includes('[mcp_servers.vectorcraft]'),appConfig.includes('[mcp_servers.cadcraft]'),appConfig.includes('[mcp_servers.opencadstudio]'))),
++    'developer_instructions = '+JSON.stringify(instructions(appConfig.includes('[mcp_servers.wordcraft]'),appConfig.includes('[mcp_servers.gridcraft]'),appConfig.includes('[mcp_servers.deckcraft]'),appConfig.includes('[mcp_servers.pdfcraft]'),appConfig.includes('[mcp_servers.solidcraft]'),appConfig.some(line=>line.startsWith('[mcp_servers.files.tools.convert_audio]')),appConfig.includes('[mcp_servers.photocraft]'),appConfig.includes('[mcp_servers.vectorcraft]'),appConfig.includes('[mcp_servers.cadcraft]'),appConfig.includes('[mcp_servers.opencadstudio]'),appConfig.some(line=>line.startsWith('[mcp_servers.photocraft.tools.doc_inspect]')))),
+     // Seed only the disposable Bash home. The CLI owns future changes.
+     ...(initialModel===undefined?[]:['model = '+JSON.stringify(initialModel)]),
+     // xterm explicitly marks pasted text. Treat fast individual keys as
+@@ -132,7 +137,7 @@ const help = [
+   forecastHelp,
+   'webos tools weather            Show how to choose a place and window',
+   'webos open APP                 Open an app, such as wordcraft',
+-  'webos open "/workspace/..."    Open a saved .docx, .xlsx, .pptx, .pdf, .sc or .dxf',
++  'webos open "/workspace/..."    Open a saved .docx, .xlsx, .pptx, .pdf, .sc, .pcraft or .dxf',
+   'For duplicate documents, choose the location above the terminal. Never guess a folder.',
+   'webos windows                  List windows and access on this workspace',
+   'webos use WINDOW               Link the exact number from open or windows',
+@@ -230,6 +235,11 @@ export async function desktopRequest(api,argv,signal) {
+       failure('Check the current PDF page in PdfCraft.');
+     return {doc,page,pages:pages.length,rotation:(rotation%360+360)%360,dirty:document.dirty};
+   }
++  if (current.app==='photocraft') {
++    const hint='Use the native PhotoCraft tools in qcodex or the controls in PhotoCraft. The canvas and undo history are shared.';
++    if(command==='tools'&&!values.length)return hint;
++    failure(hint);
++  }
+   if (current.app==='solidcraft') {
+     const hint='Use the native SolidCraft tools in qcodex or the controls in SolidCraft. The view and history are shared.';
+     if(command==='tools'&&!values.length)return hint;
+diff --git a/files-mcp.mjs b/files-mcp.mjs
+index 3805ec91529a0d8da25bfc5442d5cf344e4483eafe062ce95f1c4c0dd5f4670b..bebed137d6e27ce783053553e8f298ce68df9a067a1085e391a7092b9ffcee70 100644
+--- a/files-mcp.mjs
++++ b/files-mcp.mjs
+@@ -35,7 +35,7 @@ export async function openSavedDocument(api,answers,file,signal,opened,editor) {
+     signal.throwIfAborted();
+     const known=[
+       'The requested file does not match your selection. Reply with its full path.',
+-      'Specify the exact DOCX, XLSX, PPTX, PDF, SC or DXF filename or /workspace/ path.',
++      'Specify the exact DOCX, XLSX, PPTX, PDF, SC, PCRAFT or DXF filename or /workspace/ path.',
+       'Choose the saved document in Files, then use Apps to connect its editor.',
+       'No saved file matches that exact name or path.',
+       'Another editor is linked. Keep that document connected.',
+@@ -116,7 +116,7 @@ export function replyTarget(text) {
+   const clean=text.trim().replace(/[.!?]$/u,'').replace(/ please$/iu,'');
+   const ask=clean.replace(/^(?:(?:can|could|would) you |please )/iu,'');
+   if(/\b(?:not|instead of|never|except|don['’]t)\b/iu.test(ask)||/\sor\s/iu.test(ask))return {};
+-  const files=ask.match(/\.(?:docx|xlsx|pptx|pdf|sc|dxf)(?=["\s]|$)/igu);
++  const files=ask.match(/\.(?:docx|xlsx|pptx|pdf|sc|pcraft|dxf)(?=["\s]|$)/igu);
+   if(files){
+     if(files.length!==1)return {};
+     const line=ask.replace(/^(?:open|find|show(?: me)?|view) /iu,'');
+diff --git a/history.mjs b/history.mjs
+index e3d4f158bd5761ed774eb2c88997b5a4fd253cb8e01d923c6e24842afb7660b3..d6f4e2d311697eecc14c0ae3b156ede8b7705e13f857507518b027a63b604fac 100644
+--- a/history.mjs
++++ b/history.mjs
+@@ -158,6 +158,7 @@ function savedQuestion(thread) {
+           typeof p.call_id === 'string' && p.call_id) {
+         if (p.namespace === 'mcp__weather' && p.name === 'forecast') turn.kind = 'weather-place-v1';
+         else if ((p.namespace === 'mcp__files' || p.namespace === 'mcp__wordcraft') && p.name === 'open_document') turn.kind = 'document-location-v1';
++        else if (p.namespace === 'mcp__photocraft' && p.name === 'doc_open') turn.kind = 'document-location-v1';
+         else if (p.namespace === 'mcp__solidcraft' && p.name === 'open') turn.kind = 'document-location-v1';
+         else if (p.namespace === 'mcp__pdfcraft' && p.name === 'doc_open') turn.kind = 'document-location-v1';
+         else if (p.namespace === 'mcp__deckcraft' && p.name === 'open_presentation') turn.kind = 'document-location-v1';
+diff --git a/index.mjs b/index.mjs
+index 49b917a594f2979f0d681c6395becee11a8cbaff9b7636a985926a479c951871..20b0589de9541f6e90c30c1780f84e05d3d0cc8d50412251df9e9cd1f5bb187a 100644
+--- a/index.mjs
++++ b/index.mjs
+@@ -1,7 +1,8 @@
+ import {descriptor as documentTool,documentQuery,findDocuments} from '../files/src/open-document.mjs';
+ import {descriptor as audioTool,convertRecording,audioFailure} from '../files/src/convert-audio.mjs';
+ import {flipPhotoCopy,flipVectorCopy} from '../files/src/photo-copy.mjs';
+-import {photoMcp,vectorMcp} from './photocraft-mcp.mjs';
++import {vectorMcp} from './photocraft-mcp.mjs';
++import {linkedPhotoMcp} from './photo-editor-mcp.mjs';
+ import {fileAnswers,filesMcp} from './files-mcp.mjs';
+ import {descriptor as forecast} from '../pohoda/lib/client/forecast-command.ts';
+ import {appMcp} from './app-mcp.mjs';
+@@ -436,7 +437,7 @@ export function mount(host) {
+         answers.submitted();
+       });
+       const base = new URL('assets/qcodex/' + disk.disk.sha256 + '/',document.baseURI);
+-      const [{createKernel},{createAccountHome},wordcraft,gridcraft,deckcraft,pdfcraft,solidcraft] = await Promise.all([
++      const [{createKernel},{createAccountHome},wordcraft,gridcraft,deckcraft,pdfcraft,solidcraft,photocraft] = await Promise.all([
+         import(new URL('dist/web.mjs',base).href),
+         import(new URL('storage/browser/account-home.mjs',document.baseURI).href),
+         wordcraftMcp(desktop,answers,turns.signal),
+@@ -444,6 +445,7 @@ export function mount(host) {
+         deckcraftMcp(desktop,answers,turns.signal),
+         pdfcraftMcp(desktop,answers,turns.signal),
+         solidcraftMcp(desktop,answers,turns.signal),
++        linkedPhotoMcp(desktop,answers,turns.signal),
+         history.ready,
+       ]);
+       guard();
+@@ -452,7 +454,7 @@ export function mount(host) {
+       const device = projectFs(home,{valid,signal,notifyError:() => {
+         if (valid()) host.ui.feedback('Could not save a file. Check for changes in Files.');
+       }});
+-      const guest=appMcp([...weatherMcp(desktop,forecast),...filesMcp(desktop,documentTool,answers,{audioTool,audioFailure}),...photoMcp(desktop),...vectorMcp(desktop),...desktopMcp(desktop),...wordcraft,...gridcraft,...deckcraft,...pdfcraft,...solidcraft,...cadcraftMcp(desktop,answers),...opencadstudioMcp(desktop,answers)],()=>valid()&&!closing,turns.signal);
++      const guest=appMcp([...weatherMcp(desktop,forecast),...filesMcp(desktop,documentTool,answers,{audioTool,audioFailure}),...photocraft,...vectorMcp(desktop),...desktopMcp(desktop),...wordcraft,...gridcraft,...deckcraft,...pdfcraft,...solidcraft,...cadcraftMcp(desktop,answers),...opencadstudioMcp(desktop,answers)],()=>valid()&&!closing,turns.signal);
+       const command = webosCommand({selected,route,appCalls:guest.calls,files:ctx.files,run,valid:()=>(!initial||submitted())&&valid()&&!closing,lifetime:turns.signal,model:desktop?.model,
+         choice:answers.begin,
+         progress:message=>{ if (valid() && !closing) state('ready',message); },mark,bill:receipt});
+diff --git a/photo-editor-mcp.mjs b/photo-editor-mcp.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..0e4b8778b5f3eaeeec5f6eeeff24e0ffe2bf3960fdb6fda79370f7121bae8398
+--- /dev/null
++++ b/photo-editor-mcp.mjs
+@@ -0,0 +1,176 @@
++import {appServer,refused,result} from './app-mcp.mjs';
++import {qualified} from './mcp-calls.mjs';
++import {openSavedDocument} from './files-mcp.mjs';
++import {photoCopyDispatch,photoMcp} from './photocraft-mcp.mjs';
++import {catalogHash} from './photocraft-catalog.mjs';
++import {photoPath} from '../photocraft/webos/chat-editor.mjs';
++
++const app='photocraft';
++const same=(a,b)=>a&&b&&a.link===b.link&&a.window===b.window&&a.path===b.path;
++const documentPath=path=>photoPath(path,'.pcraft');
++const fail=message=>({result:refused(message)});
++function field(schema,value) {
++  if(schema.maxItems!==undefined&&value?.length>schema.maxItems)return false;
++  if(schema.type==='number'&&!(value>=(schema.minimum??-Infinity)&&value<=(schema.maximum??Infinity)))return false;
++}
++const input=new Set(['doc_place','doc_replace_smart_object','doc_import_data_sets']);
++const multiple=new Set(['doc_export_layers','doc_export_data_sets']);
++const mutating=new Set([...input,'command_run','command_batch','ui_menu_invoke','ui_pointer','ui_set']);
++
++async function catalog(signal) {
++  const response=await fetch(new URL('photocraft/mcp-tools.json',document.baseURI),
++    {signal,credentials:'omit',redirect:'error',mode:'same-origin',cache:'no-cache'});
++  if(!response.ok)throw Error('PhotoCraft tools unavailable');
++  const bytes=await response.arrayBuffer();
++  const hash=await crypto.subtle.digest('SHA-256',bytes);
++  signal.throwIfAborted();
++  if(Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')!==catalogHash)
++    throw Error('PhotoCraft tools changed');
++  return JSON.parse(new TextDecoder().decode(bytes));
++}
++
++function confirmed(reply,name) {
++  if(typeof reply?.isError!=='boolean'||reply.content?.length!==1)throw Error('Incomplete PhotoCraft result');
++  const {isError,content:[block]}=reply;
++  if(!isError&&['render_preview','ui_screenshot'].includes(name)) {
++    if(block?.type!=='image'||block.mimeType!=='image/png'||typeof block.data!=='string'||
++       block.data.length>4*1024*1024-1024||!/^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(block.data))
++      throw Error('Unconfirmed preview');
++    return {isError,content:[{type:'image',mimeType:'image/png',data:block.data}]};
++  }
++  if(block?.type!=='text'||typeof block.text!=='string'||!block.text.trim()||block.text.length>65536)
++    throw Error('Unconfirmed response');
++  return {isError,content:[{type:'text',text:block.text}]};
++}
++
++function server(api,answers,tools) {
++  let busy=false,issued;
++  const flip=photoCopyDispatch(api);
++  function current() {
++    const g=api.state().linked;
++    if(g?.app!==app||g.sharedView!==true||g.separateCursor||typeof g.link!=='string'||!g.link||
++       typeof g.window!=='string'||!/^[1-9]\d*$/.test(g.window)||!Number.isSafeInteger(Number(g.window))||
++       g.path!=='Untitled'&&!documentPath('/workspace/'+g.path))return null;
++    return {link:g.link,window:g.window,path:g.path==='Untitled'?null:g.path};
++  }
++  function stale() {
++    issued=undefined;
++    return {link:null,...fail('Check the canvas and Files. Use doc_inspect on the linked image before continuing. Do not replay an unconfirmed edit.')};
++  }
++  function opened(receipt,path) {
++    const g=current();
++    if(!g||g.path!==path||receipt?.app!==app||receipt.linked!==true||receipt.window!==g.window||
++       (path===null?receipt.path!=null:receipt.path!=='/workspace/'+path)||
++       receipt.status!=='Ready'&&!(path&&receipt.status==='Already open. May include unsaved changes.'))
++      throw Error('Unconfirmed project');
++    issued={...g,inspected:false};
++    return {link:g.link,result:result({path:receipt.path??null,linked:true,status:receipt.status})};
++  }
++  return appServer(tools,async(name,args,link,signal,request)=>{
++    if(!request||!Object.isFrozen(request)||request.tool!==qualified(app,name))
++      return fail('Use the registered PhotoCraft tool.');
++    if(busy)return fail('Wait for the current PhotoCraft operation.');
++    const opening=name==='doc_new'||name==='doc_open';
++    const reading=name==='doc_inspect';
++    const before=current();
++    if(opening||name==='flip_copy') {
++      if(api.state().linked)return fail('An editor is already linked. Keep it connected.');
++      if(link!=null)return stale();
++      if(name==='doc_open'&&!documentPath(args.path))return fail('Open the exact /workspace/ path to a .pcraft project.');
++      if(name==='doc_new'&&(api.state().documents||api.state().choices||
++         (args.width??1920)*(args.height??1080)>4194304||
++         args.name!==undefined&&(!args.name.trim()||/[\\/:\p{Cc}\p{Cs}]/u.test(args.name))))
++        return fail('Resolve any location choice first. Use a simple name and up to 4194304 pixels.');
++    } else {
++      if(!before||!(reading&&link==null)&&(!same(before,issued)||link!==before.link))return stale();
++      // A user may have opened a previously modified project. A fresh read
++      // follows human input without moving an old instruction to another link.
++      if(!reading&&!issued?.inspected)return fail('Inspect this canvas with doc_inspect first.');
++      if(name==='doc_close'&&!before.path)return fail('Save the linked project before closing it.');
++      if(name==='doc_save'&&!(args.path===undefined?before.path:documentPath(args.path)))
++        return fail('Choose a fresh /workspace/ .pcraft path or omit path for an existing file.');
++      if(name==='doc_export'&&!photoPath(args.path,'.png'))return fail('Choose a new /workspace/ PNG path.');
++      if(input.has(name)&&!photoPath(args.path,name==='doc_import_data_sets'?'.csv':'.png'))
++        return fail('Use the exact /workspace/ path to a PNG or CSV in Files.');
++      if(name==='doc_place'&&args.scale!==undefined&&args.fit!==undefined)
++        return fail('Set fit or scale, never both.');
++      if(multiple.has(name)&&!photoPath(args.dir,''))return fail('Use an existing account folder under /workspace/.');
++      if(name==='command_run') {
++        if(args.id==='file.placeEmbedded') {
++          if(!photoPath(args.params?.path,'.png'))return fail('Choose a /workspace/ PNG for Place Embedded.');
++        } else if(args.wait===false)return fail('Only file.placeEmbedded supports wait=false.');
++      }
++      if(name==='command_batch'&&args.steps.some(s=>s.id==='file.placeEmbedded'))
++        return fail('Place files individually. A batch cannot load a file.');
++      const steps=name==='command_batch'?args.steps:[args];
++      if(steps.some(s=>['edit.undo','edit.redo'].includes(s.id))&&
++         (name==='command_batch'||!issued?.fresh))
++        return fail('History is shared. Only when explicitly asked, inspect again and run a single undo or redo.');
++    }
++
++    busy=true;
++    try {
++      if(name==='flip_copy')return await flip(name,args,link,signal,request);
++      if(name==='doc_open')
++        return await openSavedDocument(api,answers,args.path,signal,w=>opened(w,documentPath(args.path)));
++      if(name==='doc_new') {
++        const receipt=await api.newPhotocraft(args,signal,request);
++        signal.throwIfAborted();
++        return opened(receipt,null);
++      }
++      if(!same(before,current()))return stale();
++      const reply=await api.photocraft(before.link,name,args,signal,request);
++      signal.throwIfAborted();
++      if(reply?.applied===false||reply?.status==='document-changed')return stale();
++      const value=confirmed(reply,name);
++      if(name==='doc_close'&&!value.isError) {
++        const receipt=JSON.parse(value.content[0].text);
++        if(reply.status!=='closed'||receipt?.closed!==true||receipt.path!=='/workspace/'+before.path||api.state().linked)
++          return stale();
++        issued=undefined;
++        return {link:null,result:value};
++      }
++      if(name==='doc_save'&&!value.isError) {
++        const path=args.path===undefined?before.path:documentPath(args.path);
++        const receipt=JSON.parse(value.content[0].text);
++        if(reply.status!=='saved'||reply.savedPath!==path||receipt?.path!=='/workspace/'+path||
++           Object.keys(receipt).length!==1||api.state().linked)return stale();
++        issued=undefined;
++        return {link:null,result:value};
++      }
++      if(reply.status!==undefined||!same(before,current())||reading&&value.isError)return stale();
++      if(name==='doc_export'&&!value.isError) {
++        const receipt=JSON.parse(value.content[0].text);
++        if(receipt?.path!==args.path||!Number.isSafeInteger(receipt.bytes)||receipt.bytes<1)return stale();
++      }
++      if(multiple.has(name)&&!value.isError) {
++        const {files,count}=JSON.parse(value.content[0].text);
++        if(!Array.isArray(files)||files.length!==count||count<1||count>16||
++           new Set(files).size!==count||files.some(file=>!photoPath(file,'.png')||
++              file.slice(0,file.lastIndexOf('/'))!==args.dir))return stale();
++      }
++      if(reading)issued={...before,inspected:true,fresh:true};
++      if(mutating.has(name))issued.fresh=false;
++      return {result:value,...(reading?{link:before.link}:{})};
++    } catch {
++      const reply=stale();
++      signal.throwIfAborted();
++      return reply;
++    } finally {busy=false;}
++  },field);
++}
++
++export async function linkedPhotoMcp(api,answers,lifetime) {
++  lifetime.throwIfAborted();
++  if(typeof api?.photocraft!=='function')return photoMcp(api);
++  if(!api.newPhotocraft||!api.openDocument||!api.flipPhoto||!answers?.take||
++     !['files',app].every(id=>api.catalog().some(entry=>entry.id===id)))return [];
++  try {
++    const tools=await catalog(AbortSignal.any([lifetime,AbortSignal.timeout(10000)]));
++    lifetime.throwIfAborted();
++    return [{app,tools,server:server(api,answers,tools)}];
++  } catch {
++    lifetime.throwIfAborted();
++    return [];
++  }
++}
+diff --git a/photocraft-catalog.mjs b/photocraft-catalog.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..27213fd2131f528c82d69c4c2a6540d0949daaa0db5fed1073e238cd0545c16e
+--- /dev/null
++++ b/photocraft-catalog.mjs
+@@ -0,0 +1,33 @@
++// Generated by tools/craft_catalog.py from the packaged registry.
++export const catalogHash = '0c4cc65258a3a51704174acb4f4312abdabe384e2a99556ec11a002d8f4da8b8';
++export const copyTool = {
++  "annotations": {
++    "destructiveHint": false,
++    "idempotentHint": false,
++    "openWorldHint": false,
++    "readOnlyHint": false,
++    "title": "Flip copy"
++  },
++  "description": "Mirror one RGB or RGBA PNG horizontally as a new PNG in its folder. Use the original full /workspace/ path and a separate filename. No overwrite, automatic retry or existing link.",
++  "inputSchema": {
++    "additionalProperties": false,
++    "properties": {
++      "file": {
++        "maxLength": 2059,
++        "minLength": 1,
++        "type": "string"
++      },
++      "output": {
++        "maxLength": 255,
++        "minLength": 5,
++        "type": "string"
++      }
++    },
++    "required": [
++      "file",
++      "output"
++    ],
++    "type": "object"
++  },
++  "name": "flip_copy"
++};
+diff --git a/photocraft-mcp.mjs b/photocraft-mcp.mjs
+index 9fe36c7218c65f0eb2bda8da4e0801ede0b7c613d84a7d5d2c4fbfb2f47aadea..faf4cffeab0fccdf25fd12d6ab43973bbec310cc864834642063e35e5afd8b81 100644
+--- a/photocraft-mcp.mjs
++++ b/photocraft-mcp.mjs
+@@ -1,14 +1,7 @@
+ import {appServer,refused,result} from './app-mcp.mjs';
+ import {photoFailure,vectorFailure} from '../files/src/photo-copy.mjs';
+ 
+-const tool = {
+-  name:'flip_copy',
+-  description:'Flip a PNG horizontally in a new PhotoCraft project and save a new PNG in the same folder. Name both files explicitly. Use the original /workspace/ path and a separate filename. No overwrites. Only still 8-bit RGB/RGBA, up to 16 MiB and 4 megapixels. Do not retry automatically.',
+-  inputSchema:{type:'object',properties:{
+-    file:{type:'string',minLength:1,maxLength:2059,description:'Full /workspace/ path to the original PNG.'},
+-    output:{type:'string',minLength:5,maxLength:255,description:'New PNG filename, no folder.'}
+-  },required:['file','output'],additionalProperties:false}
+-};
++import {copyTool as tool} from './photocraft-catalog.mjs';
+ 
+ const vectorTool={
+   name:'flip_copy',
+@@ -27,7 +20,13 @@ function artworkMcp(api,app,descriptor,run,failure) {
+   const apps=new Set(api.catalog().map(entry=>entry.id));
+   if(!apps.has(app)||!apps.has('files'))return [];
+   const tools=[descriptor];
+-  const server=appServer(tools,async(name,args,link,signal,request)=>{
++  const server=appServer(tools,copyDispatch(api,app,descriptor,run,failure));
++  return [{app,tools,server}];
++}
++
++export const photoCopyDispatch=api=>copyDispatch(api,'photocraft',tool,api.flipPhoto,photoFailure);
++function copyDispatch(api,app,descriptor,run,failure){
++  return async(name,args,link,signal,request)=>{
+     if(link!=null||request?.tool!=='mcp__'+app+'__flip_copy'||name!==descriptor.name)
+       return {result:refused('Use a new request for a separate artwork copy.')};
+     try {
+@@ -38,8 +37,7 @@ function artworkMcp(api,app,descriptor,run,failure) {
+       signal.throwIfAborted();
+       return {result:refused(failure(error))};
+     }
+-  });
+-  return [{app,tools,server}];
++  };
+ }
+ 
+ // Narrow an authenticated request. This never creates a command or fills
+diff --git a/server/__init__.py b/server/__init__.py
+index e709485a5414cc220163a9325b919063924f907e5d342b2711f84f64f6bcea1f..a01a1fed4fcd55fbfc8611927135d4fa82080c45fb6a897ce1d582cc72d13a36 100644
+--- a/server/__init__.py
++++ b/server/__init__.py
+@@ -19,6 +19,7 @@ from .gridcraft_catalog import GRIDCRAFT
+ from .deckcraft_catalog import DECKCRAFT
+ from .pdfcraft_catalog import PDFCRAFT
+ from .solidcraft_catalog import SOLIDCRAFT
++from .photocraft_catalog import PHOTOCRAFT
+ from .history_store import HistoryStore, HistoryError
+ 
+ MODEL = 'qwen4-llm-49-gpu'
+@@ -142,6 +143,8 @@ def _local_items(value, depth=0):
+ def _editor_image(namespace, name):
+     return ((namespace == 'mcp__wordcraft' and name in ('render_page', 'screenshot')
+              and name in WORDCRAFT) or
++            (namespace == 'mcp__photocraft' and name in ('render_preview', 'ui_screenshot')
++             and name in PHOTOCRAFT) or
+             (namespace == 'mcp__deckcraft' and name in ('render_slide', 'screenshot')
+              and name in DECKCRAFT) or
+             (namespace == 'mcp__pdfcraft' and name in ('page_render', 'render_preview', 'model_render',
+@@ -198,7 +201,7 @@ def _local_input(items):
+ # Their schemas come from the app. This allowlist grants no browser access.
+ _APP_TOOLS = {'mcp__wordcraft': WORDCRAFT, 'mcp__gridcraft': GRIDCRAFT,
+               'mcp__deckcraft': DECKCRAFT, 'mcp__pdfcraft': PDFCRAFT,
+-              'mcp__solidcraft': SOLIDCRAFT, 'mcp__photocraft': frozenset({'flip_copy'}),
++              'mcp__solidcraft': SOLIDCRAFT, 'mcp__photocraft': PHOTOCRAFT,
+               'mcp__vectorcraft': frozenset({'flip_copy'}),
+               'mcp__cadcraft': frozenset({'execute', 'inspect_drawing', 'new_drawing', 'open', 'save'}),
+               'mcp__opencadstudio': frozenset({'execute', 'inspect_drawing', 'new_drawing', 'open', 'save'}),
+@@ -302,6 +305,9 @@ def _client_tool(tool):
+         allowed = _GROUPS[ns]
+         if ns == 'mcp__files' and len(members) == 1:
+             allowed = frozenset({'open_document'})
++        if ns == 'mcp__photocraft' and len(members) == 1:
++            # Accept the previous complete copy-only namespace during a rollout.
++            allowed = frozenset({'flip_copy'})
+         if (not set(tool) <= {'type','name','description','tools'} or
+                 len(members) != len(allowed)):
+             return False
+diff --git a/server/photocraft_catalog.py b/server/photocraft_catalog.py
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..fda8b8de9ecdfb4561d27b2dce220e2b7ac98264ef50683fc8fb208db265ef34
+--- /dev/null
++++ b/server/photocraft_catalog.py
+@@ -0,0 +1,32 @@
++"""Generated by tools/craft_catalog.py from the packaged registry."""
++
++CATALOG_SHA256 = '0c4cc65258a3a51704174acb4f4312abdabe384e2a99556ec11a002d8f4da8b8'
++PHOTOCRAFT = frozenset((
++    'agent_folders',
++    'command_batch',
++    'command_list',
++    'command_run',
++    'control_call',
++    'doc_close',
++    'doc_export',
++    'doc_export_data_sets',
++    'doc_export_layers',
++    'doc_import_data_sets',
++    'doc_inspect',
++    'doc_new',
++    'doc_open',
++    'doc_place',
++    'doc_replace_smart_object',
++    'doc_save',
++    'doc_select',
++    'flip_copy',
++    'jobs_cancel',
++    'jobs_list',
++    'render_preview',
++    'session_list',
++    'ui_inspect',
++    'ui_menu_invoke',
++    'ui_pointer',
++    'ui_screenshot',
++    'ui_set',
++))
+diff --git a/tests/photo-editor-mcp.integration.mjs b/tests/photo-editor-mcp.integration.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..7b4242017d51af20e92899a84f78ab5cd5f8b656e6ce98ff78e990cc5fc9741e
+--- /dev/null
++++ b/tests/photo-editor-mcp.integration.mjs
+@@ -0,0 +1,113 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++import {randomUUID} from 'node:crypto';
++import {result,refused} from '../app-mcp.mjs';
++import {linkedPhotoMcp} from '../photo-editor-mcp.mjs';
++import {photoSession} from './photo-session.mjs';
++const bytes=readFileSync(process.env.PHOTOCRAFT_MCP_CATALOG);
++const tools=JSON.parse(bytes);
++const path='/workspace/Pictures/Lake.pcraft';
++
++async function setup(t) {
++  const life=new AbortController(),state={linked:null},ops=[];
++  t.after(()=>{life.abort();delete globalThis.document;});
++  globalThis.document={baseURI:'https://desktop.invalid/viewer/'};
++  const request=t.mock.method(globalThis,'fetch',async()=>new Response(bytes));
++  function attach(file) {
++    state.linked={app:'photocraft',window:'5',link:randomUUID(),path:file?.slice(11)??'Untitled',sharedView:true};
++    return {linked:true,window:'5',app:'photocraft',status:'Ready',...(file?{path:file}:{})};
++  }
++  const api={catalog:()=>[{id:'photocraft'},{id:'files'}],state:()=>state,
++    async newPhotocraft(args,signal,request){ops.push(request);return attach();},
++    async openDocument(file){ops.push(file);return attach(file);},
++    async flipPhoto(file,output,signal,request){ops.push(request);return {file,output};},
++    async photocraft(link,name,args,signal,request){
++      assert.equal(link,state.linked.link);
++      assert.ok(Object.isFrozen(request));
++      assert.equal(request.tool,'mcp__photocraft__'+name);
++      ops.push(request);
++      if(name==='doc_save'){
++        state.linked=null;
++        return {...result({path:args.path??path}),status:'saved',savedPath:(args.path??path).slice(11)};
++      }
++      if(name==='doc_export')return result({path:args.path,bytes:487});
++      return {...result({name}),private:'never returned'};
++    }};
++  const h=await photoSession(api,life.signal);
++  const [url,options]=request.mock.calls[0].arguments;
++  assert.equal(url.href,'https://desktop.invalid/viewer/photocraft/mcp-tools.json');
++  assert.deepEqual([options.credentials,options.mode,options.redirect],['omit','same-origin','error']);
++  return {...h,api,life,request,ops,state,attach};
++}
++
++test('the guest lists the signed native catalog including exactly one flip_copy',async t=>{
++  const h=await setup(t);
++  assert.deepEqual(h.names,tools.map(t=>t.name));
++  assert.equal(h.names.filter(n=>n==='flip_copy').length,1);
++  for(const n of h.names)assert.ok(h.config.includes('[mcp_servers.photocraft.tools.'+n+']\napproval_mode = "approve"'));
++  assert.ok(!tools.find(t=>t.name==='control_call').inputSchema.properties.method.enum.includes('app.quit'));
++  for(const body of [new Response('[]'),new Response(bytes.toString()+' '),new Response('',{status:404})]){
++    h.request.mock.mockImplementation(async()=>body);
++    assert.deepEqual(await linkedPhotoMcp(h.api,{take(){}},h.life.signal),[]);
++  }
++});
++test('only a matching completed call reaches a linked inspected canvas, exactly once',async t=>{
++  const h=await setup(t);
++  assert.ok((await h.call('doc_new',{width:4096,height:4096})).isError);
++  assert.ok(!(await h.call('doc_new',{width:64,height:48})).isError);
++  assert.ok((await h.call('command_run',{id:'layer.new.layer'})).isError);
++  assert.ok(!(await h.call('doc_inspect')).isError);
++  assert.equal(h.ops.length,2);
++  const packet=await h.select('command_run',{id:'image.adjustments.invert'});
++  const first=await h.invoke(packet);
++  assert.equal(first.result.isError,false);
++  assert.doesNotMatch(JSON.stringify(first.result),/never returned/);
++  assert.equal(await h.invoke(packet),null);
++  assert.equal(h.ops.length,3);
++  const mismatch=await h.select('command_run',{id:'select.all'},{name:'doc_close'});
++  assert.equal(await h.invoke(mismatch),null);
++  assert.equal(h.ops.length,3);
++});
++test('manual link requires inspection and shared undo requires a new read after an edit',async t=>{
++  const h=await setup(t);
++  h.attach(path);
++  assert.ok((await h.call('command_run',{id:'edit.undo'})).isError);
++  assert.ok(!(await h.call('doc_inspect')).isError);
++  assert.ok(!(await h.call('command_run',{id:'select.all'})).isError);
++  assert.ok((await h.call('command_run',{id:'edit.undo'})).isError);
++  await h.call('doc_inspect');
++  assert.ok((await h.call('command_batch',{steps:[{id:'edit.undo'}]})).isError);
++  assert.ok(!(await h.call('ui_menu_invoke',{id:'edit.undo'})).isError);
++  h.attach('/workspace/Pictures/Elsewhere.pcraft');
++  assert.ok((await h.call('command_run',{id:'select.all'})).isError);
++  assert.equal(h.ops.length,4);
++});
++test('exact project and PNG destinations, no retarget, save consumes the link',async t=>{
++  const h=await setup(t);
++  for(const bad of ['../a.pcraft','/workspace/../b.pcraft','/workspace/.d/b.pcraft','/workspace/a.pdf'])
++    assert.ok((await h.call('doc_open',{path:bad})).isError);
++  assert.equal(h.ops.length,0);
++  assert.ok(!(await h.call('doc_open',{path})).isError);
++  await h.call('doc_inspect');
++  assert.ok((await h.call('doc_open',{path})).isError);
++  assert.ok((await h.call('doc_export',{path})).isError);
++  assert.ok(!(await h.call('doc_export',{path:'/workspace/Views/Lake.png'})).isError);
++  assert.ok(!(await h.call('doc_save')).isError);
++  assert.equal(h.state.linked,null);
++  assert.ok((await h.call('doc_save')).isError);
++  assert.equal(h.ops.length,4);
++});
++test('shape, bounds and an unconfirmed write do not fall back to another tool',async t=>{
++  const h=await setup(t);
++  h.attach(path);
++  await h.call('doc_inspect');
++  for(const [name,args] of [['doc_inspect',{index:1}],['command_batch',{steps:Array(17).fill({id:'select.all'})}],
++    ['command_run',{id:'select.all',wait:false}],['doc_export',{path,window:1}],['render_preview',{max_side:1025}]])
++    assert.ok((await h.call(name,args)).isError);
++  assert.equal(h.ops.length,1);
++  h.api.photocraft=async()=>result({path});
++  assert.ok((await h.call('doc_save')).isError);
++  h.api.photocraft=async()=>refused('check');
++  assert.ok((await h.call('doc_inspect')).isError);
++});
+diff --git a/tests/photo-session.mjs b/tests/photo-session.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..4c504f64939632ad2b538c377ca8b909d2b78b7270eba2f6d99f0d37f636969f
+--- /dev/null
++++ b/tests/photo-session.mjs
+@@ -0,0 +1,57 @@
++// Run the actual guest command, catalog and authenticated stream matcher with
++// an in-process provider. No user profile, model, network or account required.
++import {appMcp} from '../app-mcp.mjs';
++import {MODEL,webosCommand} from '../bridge.mjs';
++import {linkedPhotoMcp} from '../photo-editor-mcp.mjs';
++import {fileAnswers} from '../files-mcp.mjs';
++
++function io(body,signal){
++  const chunks=[];
++  return {args:[],signal,
++    stdin:new ReadableStream({start(c){c.enqueue(new TextEncoder().encode(JSON.stringify(body)+'\n'));c.close();}}),
++    stdout:new WritableStream({write(chunk){chunks.push(chunk);}}),
++    async json(){return JSON.parse(await new Blob(chunks).text());}};
++}
++export async function photoSession(api,lifetime=new AbortController().signal) {
++  const answers=fileAnswers(api,{submittedInput:()=>()=>true},lifetime);
++  const registrations=await linkedPhotoMcp(api,answers,lifetime);
++  if(registrations.length!==1)throw Error('Missing PhotoCraft registration');
++  const guest=appMcp(registrations,()=>true,lifetime);
++  async function invoke(packet,signal=lifetime) {
++    const exchange=io(packet,signal);
++    if(await guest.commands.photocraft_mcp(exchange))return null;
++    return exchange.json();
++  }
++  const listing=await invoke({method:'tools/list'});
++  const names=listing.result.tools.map(t=>t.name);
++  const namespace='mcp__photocraft';
++  const tools=[{type:'namespace',name:namespace,tools:listing.result.tools.map(t=>
++    ({type:'function',name:t.name,description:t.description,parameters:t.inputSchema}))}];
++  const thread=crypto.randomUUID();
++  let response,link=null;
++  const relay=webosCommand({run:crypto.randomUUID(),lifetime,valid:()=>true,appCalls:guest.calls,choice:answers.begin,
++    model(){},progress(){},bill(){},files:{async request(op){if(op!=='authorize')throw Error(op);return {ticket:'x'.repeat(43)};}},
++    send:async()=>response});
++  async function select(name,args={},final={}) {
++    const id=crypto.randomUUID(),call_id='call_'+id,operation='op_'+id.replaceAll('-','');
++    const item={type:'function_call',id:'fc_'+id,namespace,name,call_id,arguments:JSON.stringify(args)};
++    const events=[{type:'response.output_item.done',output_index:0,item},
++      {type:'response.completed',response:{status:'completed',output:[{...item,...final}]}}];
++    response=new Response(events.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''),
++      {status:200,headers:{'content-type':'text/event-stream'}});
++    const body={v:1,thread,turn:crypto.randomUUID(),requestId:crypto.randomUUID(),
++      body:{model:MODEL,input:[{type:'message',id:crypto.randomUUID(),role:'user',
++        content:[{type:'input_text',text:'PhotoCraft fixture'}]}],stream:true,store:false,tools}};
++    if(await relay(io(body,lifetime)))throw Error('Incomplete provider response');
++    return {method:'tools/call',listing:listing.listing,providerCall:call_id,params:{name,arguments:args},
++      request:{operation,tool:namespace+'__'+name},link};
++  }
++  async function call(name,args={}) {
++    const packet=await select(name,args);
++    const answer=await invoke(packet);
++    if(!answer||JSON.stringify(answer.request)!==JSON.stringify(packet.request))throw Error('Unconfirmed call');
++    if(Object.hasOwn(answer,'link'))link=answer.link;
++    return answer.result;
++  }
++  return {call,select,invoke,names,tools,config:guest.config};
++}
+diff --git a/tests/test_photocraft_relay.py b/tests/test_photocraft_relay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..591035e0a20a5c19a1233c67cbe85ee418ed7bdbe08d7048a8358337d19ba49e
+--- /dev/null
++++ b/tests/test_photocraft_relay.py
+@@ -0,0 +1,98 @@
++"""PhotoCraft relay compatibility, catalog generation and image receipts."""
++import hashlib
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++import unittest
++from aiohttp import web
++from test_broker import packet, picture
++from test_wordcraft_relay import group, member, pair
++from webos_qcodex import decode
++from webos_qcodex.photocraft_catalog import PHOTOCRAFT, CATALOG_SHA256
++from webos_qcodex.pdfcraft_catalog import PDFCRAFT
++
++NS = 'mcp__photocraft'
++
++
++class PhotoCraft(unittest.TestCase):
++    def send(self, tools, history=()):
++        data = packet()
++        data['body']['tools'] = tools
++        data['body']['input'].extend(history)
++        return json.loads(decode(json.dumps(data).encode(), data['requestId']))
++
++    def refused(self, tools, history=()):
++        with self.assertRaises(web.HTTPBadRequest):
++            self.send(tools, history)
++
++    def test_both_reviewed_catalogs_and_no_arbitrary_partial_group(self):
++        full = group(NS, PHOTOCRAFT)
++        old = group(NS, ['flip_copy'])
++        self.send([full])
++        self.send([old])
++        self.send([full, group('mcp__vectorcraft', ['flip_copy']), group('mcp__pdfcraft', PDFCRAFT)])
++        self.refused([full, old])
++        for key in PHOTOCRAFT:
++            with self.subTest(key=key):
++                self.refused([member(key)])
++                self.refused([group(NS, PHOTOCRAFT - {key})])
++                self.refused([group(NS, (PHOTOCRAFT - {key}) | {'arbitrary_method'})])
++                self.send([], pair(key, 'done', NS))
++
++    def test_only_paired_image_calls_and_exact_namespaces(self):
++        full = group(NS, PHOTOCRAFT)
++        for name in PHOTOCRAFT:
++            reply = pair(name, [picture()], NS)
++            if name in ('ui_screenshot', 'render_preview'):
++                self.send([full], reply)
++                self.send([], reply)
++            else:
++                self.refused([full], reply)
++            self.refused([full], reply[:1])
++        mixed = pair('render_preview', [picture()], NS, 'a') + pair('render_preview', [picture()], 'mcp__pdfcraft', 'b')
++        self.send([], mixed)
++        mixed[1]['namespace'] = 'mcp__pdfcraft'
++        self.refused([], mixed)
++        self.refused([full], pair('doc_save', [picture()], NS))
++        self.refused([full], pair('doc_export', 'ok', 'mcp__vectorcraft'))
++
++    @unittest.skipUnless(os.getenv('PHOTOCRAFT_MCP_CATALOG'), 'supply packaged mcp-tools.json')
++    def test_complete_packaged_tool_schema(self):
++        raw = Path(os.environ['PHOTOCRAFT_MCP_CATALOG']).read_bytes()
++        self.assertEqual(hashlib.sha256(raw).hexdigest(), CATALOG_SHA256)
++        catalog = json.loads(raw)
++        self.assertEqual({tool['name'] for tool in catalog}, PHOTOCRAFT)
++        tools = [dict(type='namespace',name=NS,tools=[
++            dict(type='function',name=t['name'],parameters=t['inputSchema'],description=t['description'])
++            for t in catalog])]
++        out = self.send(tools)
++        self.assertEqual(out['tools'], tools)
++
++    @unittest.skipUnless(os.getenv('PHOTOCRAFT_MCP_CATALOG'), 'supply packaged mcp-tools.json')
++    def test_viewer_build_refuses_catalog_drift_without_writing(self):
++        root = Path(__file__).resolve().parents[1]
++        with TemporaryDirectory() as temp:
++            component = Path(temp)
++            registry = component / 'mcp-tools.json'
++            registry.write_bytes(Path(os.environ['PHOTOCRAFT_MCP_CATALOG']).read_bytes())
++            relay = component / 'relay.py'
++            browser = component / 'browser.mjs'
++            command = [sys.executable, '-IB', str(root / 'tools/craft_catalog.py'), 'photocraft',
++                       str(component), str(relay), '--photo-browser', str(browser)]
++            subprocess.run(command, check=True)
++            self.assertEqual(relay.read_bytes(), (root / 'server/photocraft_catalog.py').read_bytes())
++            self.assertEqual(browser.read_bytes(), (root / 'photocraft-catalog.mjs').read_bytes())
++            command.append('--check')
++            subprocess.run(command, check=True)
++            for changed in (registry, relay, browser):
++                with self.subTest(changed=changed.name):
++                    before = changed.read_bytes()
++                    changed.write_bytes(before + b' ')
++                    result = subprocess.run(command, capture_output=True)
++                    self.assertNotEqual(result.returncode, 0)
++                    self.assertIn(b'does not match', result.stderr)
++                    self.assertEqual(changed.read_bytes(), before + b' ')
++                    changed.write_bytes(before)
+diff --git a/tools/craft_catalog.py b/tools/craft_catalog.py
+index 377b86c38068799863ec4e3ecb7872a00ca874de51a13a717aeb39c6c9e4db4c..6dbb917c26da98d019f60ea20810d155e0f3999300ab76e25fd413ce904a51c6 100644
+--- a/tools/craft_catalog.py
++++ b/tools/craft_catalog.py
+@@ -6,7 +6,7 @@ from pathlib import Path
+ import re
+ 
+ 
+-APPS = {'wordcraft': 20, 'gridcraft': 23, 'deckcraft': 27, 'pdfcraft': 150, 'solidcraft': 8}
++APPS = {'wordcraft': 20, 'gridcraft': 23, 'deckcraft': 27, 'pdfcraft': 150, 'solidcraft': 8, 'photocraft': None}
+ 
+ 
+ def generate(component, app):
+@@ -14,7 +14,7 @@ def generate(component, app):
+         raise ValueError('Unknown editor')
+     raw = (component / 'mcp-tools.json').read_bytes()
+     tools = json.loads(raw)
+-    if not isinstance(tools, list) or len(tools) != APPS[app]:
++    if not isinstance(tools, list) or not tools or (APPS[app] is not None and len(tools) != APPS[app]):
+         raise ValueError('Invalid editor tool count')
+     names = set()
+     for spec in tools:
+@@ -27,6 +27,8 @@ def generate(component, app):
+                 not isinstance(schema, dict) or schema.get('type') != 'object'):
+             raise ValueError('Invalid editor tool definition')
+         names.add(name)
++    if app == 'photocraft' and not {'flip_copy', 'doc_inspect', 'doc_save'}.issubset(names):
++        raise ValueError('Missing PhotoCraft tools')
+     source = 'wordcraft_catalog.py' if app == 'wordcraft' else 'craft_catalog.py'
+     lines = [f'"""Generated by tools/{source} from the packaged registry."""', '',
+              f'CATALOG_SHA256 = {hashlib.sha256(raw).hexdigest()!r}',
+@@ -35,10 +37,33 @@ def generate(component, app):
+     return '\n'.join([*lines, '))', ''])
+ 
+ 
++def photo_browser(component):
++    # Older hosts can only make a PNG copy. Derive even that descriptor
++    # from exactly the same artifact as the full account registration.
++    generate(component, 'photocraft')
++    raw = (component / 'mcp-tools.json').read_bytes()
++    copy, = (t for t in json.loads(raw) if t['name'] == 'flip_copy')
++    return '\n'.join(['// Generated by tools/craft_catalog.py from the packaged registry.',
++                      f'export const catalogHash = {hashlib.sha256(raw).hexdigest()!r};',
++                      'export const copyTool = ' + json.dumps(copy, ensure_ascii=False, indent=2) + ';', ''])
++
++
+ if __name__ == '__main__':
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('app', choices=sorted(APPS))
+     parser.add_argument('component', type=Path)
+     parser.add_argument('output', type=Path)
++    parser.add_argument('--photo-browser', type=Path)
++    parser.add_argument('--check', action='store_true', help='Verify both outputs without modifying the source tree')
+     args = parser.parse_args()
+-    args.output.write_text(generate(args.component, args.app), encoding='utf-8')
++    files = [(args.output, generate(args.component, args.app))]
++    if args.photo_browser:
++        if args.app != 'photocraft':
++            parser.error('--photo-browser requires photocraft')
++        files.append((args.photo_browser, photo_browser(args.component)))
++    for file, text in files:
++        if args.check:
++            if file.read_bytes() != text.encode('utf-8'):
++                parser.error(f'{file.name} does not match the packaged {args.app} registry')
++        else:
++            file.write_text(text, encoding='utf-8')

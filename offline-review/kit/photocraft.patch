@@ -1,0 +1,2231 @@
+diff --git a/apps/photocraft-web/src/account_host.rs b/apps/photocraft-web/src/account_host.rs
+index 3d6951ad6e25faf6655daa01723f248e443673e6..28435e36d291700618686d4f6f2fb73587f0ff9a 100644
+--- a/apps/photocraft-web/src/account_host.rs
++++ b/apps/photocraft-web/src/account_host.rs
+@@ -205,11 +205,18 @@ struct SaveCaptureRequest {
+     project: RecoveryRequest,
+     path: String,
+     session_save: bool,
++    linked: bool,
+ }
+ 
+ impl SaveCaptureRequest {
+     fn result_packet(&self) -> Result<Object, String> {
+-        let message = packet(if self.session_save { "photocraft:account-session-save-result" } else { "photocraft:account-autosave-result" })?;
++        let message = packet(if self.linked {
++            "photocraft:account-operation-result"
++        } else if self.session_save {
++            "photocraft:account-session-save-result"
++        } else {
++            "photocraft:account-autosave-result"
++        })?;
+         put(&message, "requestId", self.project.id.as_str())?;
+         put(&message, "reviewedRevision", self.project.revision.to_string())?;
+         Ok(message)
+@@ -235,7 +242,15 @@ struct CloseRequest {
+     started: bool,
+ }
+ 
++struct Screen {
++    frame: std::sync::mpsc::Receiver<std::sync::Arc<egui::ColorImage>>,
++    deadline_ms: f64,
++}
++
+ struct OperationRequest {
++    source: Option<ArrayBuffer>,
++    screen: Option<Screen>,
++    pointer: Option<(serde_json::Value, f64)>,
+     id: String,
+     document: DocId,
+     path: Option<String>,
+@@ -248,11 +263,42 @@ impl OperationRequest {
+     fn read(data: &JsValue) -> Option<Self> {
+         let path = field(data, "path")?;
+         let path = if path.is_null() { None } else { Some(path.as_string().filter(|path| path.len() <= 2048)?) };
+-        let command = text(data, "command")
+-            .filter(|value| matches!(value.as_str(), "document.inspect" | "layer.rename" | "image.flip_horizontal" | "document.export_png"))?;
+-        let encoded_args = text(data, "args").filter(|value| value.len() <= 2048)?;
++        let command = text(data, "command").filter(|value| {
++            matches!(
++                value.as_str(),
++                "document.inspect"
++                    | "layer.rename"
++                    | "image.flip_horizontal"
++                    | "document.export_png"
++                    | "mcp.call"
++                    | "mcp.save"
++                    | "mcp.screen"
++                    | "mcp.import"
++                    | "mcp.export"
++            )
++        })?;
++        let limit = if command.starts_with("mcp.") { 16 * 1024 } else { 2048 };
++        let encoded_args = text(data, "args").filter(|value| value.len() <= limit)?;
+         let args = serde_json::from_str(&encoded_args).ok()?;
+-        Some(Self { id: request_id(data)?, document: DocId(text(data, "documentId")?.parse().ok()?), path, command, encoded_args, args })
++        let input = field(data, "source")?;
++        let source = if command == "mcp.import" {
++            input.dyn_into::<ArrayBuffer>().ok().filter(|buffer| (1..=16 * 1024 * 1024).contains(&buffer.byte_length())).map(Some)?
++        } else if input.is_undefined() {
++            None
++        } else {
++            return None;
++        };
++        Some(Self {
++            source,
++            screen: None,
++            pointer: None,
++            id: request_id(data)?,
++            document: DocId(text(data, "documentId")?.parse().ok()?),
++            path,
++            command,
++            encoded_args,
++            args,
++        })
+     }
+ 
+     // The same-origin host holds the one-use approval only while this request
+@@ -265,6 +311,9 @@ impl OperationRequest {
+         put(&request, "path", self.path.as_deref().map_or(JsValue::NULL, JsValue::from_str))?;
+         put(&request, "command", self.command.as_str())?;
+         put(&request, "args", self.encoded_args.as_str())?;
++        if let Some(bytes) = &self.source {
++            put(&request, "source", bytes.clone())?;
++        }
+         let allowed = field(window.as_ref(), "__webosPhotoCommit")
+             .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+             .and_then(|gate| gate.call1(window.as_ref(), request.as_ref()).ok())
+@@ -394,7 +443,7 @@ impl AccountHost {
+                         && let Some(path) = text(&data, "path").filter(|path| !path.is_empty() && path.len() <= 2048)
+                     {
+                         let session_save = kind.as_deref() == Some("photocraft:account-session-save");
+-                        inbox.save_capture = Some(SaveCaptureRequest { project, path, session_save });
++                        inbox.save_capture = Some(SaveCaptureRequest { project, path, session_save, linked: false });
+                         wake.request_repaint();
+                     }
+                     return;
+@@ -670,8 +719,61 @@ impl AccountHost {
+         self.parent.send(&message, &transfer)
+     }
+ 
++    // Use the ordinary writer and receipt. No separate JS serialization of a
++    // native project. A successful capture sends the operation result directly.
++    fn capture_linked_save(&self, app: &mut PhotocraftApp, op: &OperationRequest) -> Result<(), String> {
++        let revision = op.args["revision"].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or("Missing revision")?;
++        let destination = op.args["destination"].as_str().ok_or("Missing destination")?;
++        let project = RecoveryRequest { id: op.id.clone(), document: op.document, revision };
++        self.exchange.borrow_mut().dispatching_capture = Some(SaveCaptureRequest { project, path: destination.into(), session_save: true, linked: true });
++        let outcome = app.begin_linked_save(op.document, op.path.as_deref(), revision, destination);
++        let mut inbox = self.exchange.borrow_mut();
++        inbox.dispatching_capture = None;
++        outcome?;
++        if inbox.pending.is_none() {
++            return Err("PhotoCraft did not capture this canvas.".into());
++        }
++        Ok(())
++    }
++
++    // Capture this eframe viewport only. Never touch the surrounding desktop.
++    // Keep the same operation in the single-slot inbox while the GPU responds.
++    fn capture_screen(&self, app: &PhotocraftApp, op: &mut OperationRequest) -> Result<Option<(serde_json::Value, Vec<u8>)>, String> {
++        app.verify_linked_canvas(op.document, op.path.as_deref(), &op.args)?;
++        let ctx = app.ctx();
++        let now = js_sys::Date::now();
++        if let Some(screen) = &op.screen {
++            if now >= screen.deadline_ms {
++                return Err("The PhotoCraft renderer timed out.".into());
++            }
++            match screen.frame.try_recv() {
++                Ok(image) => {
++                    let [width, height] = image.size;
++                    if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 16 * 1024 * 1024 {
++                        return Err("Reduce the PhotoCraft window size before capturing it.".into());
++                    }
++                    let bytes = image.pixels.iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
++                    let info = serde_json::json!({"revision": op.args["revision"], "width":width, "height":height, "format":"rgba8"});
++                    return Ok(Some((info, bytes)));
++                }
++                Err(std::sync::mpsc::TryRecvError::Empty) => {}
++                Err(_) => return Err("PhotoCraft could not capture this window.".into()),
++            }
++        } else {
++            let (send, frame) = std::sync::mpsc::channel();
++            let repaint = ctx.clone();
++            ctx.request_screenshot(move |image| {
++                let _ = send.send(image);
++                repaint.request_repaint();
++            });
++            op.screen = Some(Screen { frame, deadline_ms: now + 8000.0 });
++        }
++        ctx.request_repaint_after(std::time::Duration::from_millis(50));
++        Ok(None)
++    }
++
+     pub fn apply_operation(&self, app: &mut PhotocraftApp, browser_work_pending: bool) -> Result<(), String> {
+-        let (op, pending) = {
++        let (mut op, pending) = {
+             let mut inbox = self.exchange.borrow_mut();
+             let Some(op) = inbox.operation.take() else { return Ok(()) };
+             let pending = inbox.close.is_some()
+@@ -688,11 +790,62 @@ impl AccountHost {
+                 || !inbox.session_commands.is_empty();
+             (op, pending)
+         };
+-        let canvas = matches!(op.command.as_str(), "image.flip_horizontal" | "document.export_png");
++        let canvas = matches!(
++            op.command.as_str(),
++            "image.flip_horizontal" | "document.export_png" | "mcp.call" | "mcp.save" | "mcp.screen" | "mcp.import" | "mcp.export"
++        );
+         let result = if (browser_work_pending && op.command != "document.inspect") || (canvas && pending) {
+             Err("Finish the active PhotoCraft browser operation first".into())
+-        } else if canvas && let Err(error) = op.admit_canvas(&self.window, &self.parent.generation) {
++        } else if canvas
++            && op.screen.is_none()
++            && op.pointer.is_none()
++            && let Err(error) = op.admit_canvas(&self.window, &self.parent.generation)
++        {
+             Err(error)
++        } else if op.command == "mcp.screen" {
++            match self.capture_screen(app, &mut op) {
++                Ok(None) => {
++                    self.exchange.borrow_mut().operation = Some(op);
++                    return Ok(());
++                }
++                Ok(Some((info, bytes))) => Ok((info, Some(bytes))),
++                Err(error) => Err(error),
++            }
++        } else if op.command == "mcp.save" {
++            match self.capture_linked_save(app, &op) {
++                Ok(()) => return Ok(()),
++                Err(reason) => Err(reason),
++            }
++        } else if op.command == "mcp.import" {
++            let input = op.source.as_ref().ok_or("Missing PhotoCraft input")?;
++            app.import_linked_file(op.document, op.path.as_deref(), op.args, Uint8Array::new(input).to_vec()).map(|info| (info, None))
++        } else if op.command == "mcp.export" {
++            app.export_linked_files(op.document, op.path.as_deref(), op.args).map(|(info, bytes)| (info, Some(bytes)))
++        } else if op.command == "mcp.call" {
++            // Injection is asynchronous. Wait for the tool host to consume the
++            // entire gesture and report its final revision exactly once.
++            if let Some((before, deadline)) = &op.pointer {
++                if js_sys::Date::now() >= *deadline {
++                    Err("PhotoCraft could not confirm the stroke. Check the image before continuing.".into())
++                } else if app.linked_pointer_idle() {
++                    app.finish_linked_pointer(op.document, op.path.as_deref(), before).map(|info| (info, None))
++                } else {
++                    app.ctx().request_repaint();
++                    self.exchange.borrow_mut().operation = Some(op);
++                    return Ok(());
++                }
++            } else {
++                let pointer = op.args["name"] == "ui_pointer";
++                let reply = app.execute_linked_tool(op.document, op.path.as_deref(), std::mem::take(&mut op.args));
++                match reply {
++                    Ok(info) if pointer => {
++                        op.pointer = Some((info, js_sys::Date::now() + 8000.0));
++                        self.exchange.borrow_mut().operation = Some(op);
++                        return Ok(());
++                    }
++                    other => other.map(|info| (info, None)),
++                }
++            }
+         } else if op.command == "document.export_png" {
+             app.capture_account_png(op.document, op.path.as_deref(), &op.args).map(|(info, bytes)| (info, Some(bytes)))
+         } else {
+@@ -701,6 +854,11 @@ impl AccountHost {
+         let message = packet("photocraft:account-operation-result")?;
+         put(&message, "requestId", op.id)?;
+         put(&message, "documentId", op.document.0.to_string())?;
++        if matches!(op.command.as_str(), "mcp.call" | "mcp.import") {
++            let state = Object::new();
++            project_fields(&state, browser_project_state(app, browser_work_pending))?;
++            put(&message, "projectState", state)?;
++        }
+         let transfer = Array::new();
+         match result {
+             Ok((value, bytes)) => {
+diff --git a/crates/automation/src/server.rs b/crates/automation/src/server.rs
+index 993b12b3acce91008c2bfea6afb29aca43b692cf..46f9db5e43d8646fdf8b3300eda95d250954005b 100644
+--- a/crates/automation/src/server.rs
++++ b/crates/automation/src/server.rs
+@@ -997,7 +997,7 @@ impl PhotocraftMcp {
+         to_result(b.call_read("engine.execute", json!({"command": "document.inspect", "params": params})).await)
+     }
+ 
+-    #[tool(description = "Render the flattened document and return it as a PNG image (bridge mode: window screenshot).")]
++    #[tool(description = "Render the flattened document as a PNG. The GUI uses the active document. Older GUI versions return a window screenshot.")]
+     async fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> Result<CallToolResult, McpError> {
+         let max = p.max_side.unwrap_or(1024);
+         if let Some(r) = self
+@@ -1020,24 +1020,52 @@ impl PhotocraftMcp {
+             return Ok(no_backend());
+         };
+         if p.index.is_some() {
+-            return Ok(fail("`index` is only supported in headless mode; bridge previews capture the app window"));
++            return Ok(fail("`index` is only supported in headless mode; select the active document first"));
+         }
+-        self.screenshot(&b, Some(max)).await
++        if max > MAX_PREVIEW_SIDE {
++            return Ok(fail(format!("automation preview side exceeds {MAX_PREVIEW_SIDE} pixels")));
++        }
++        let reply = match b.call_read("app.preview", json!({"maxSide":max})).await {
++            Ok(reply) => reply,
++            // Preserve the established window preview only on old versions
++            // without the document method. Never retry a failed render.
++            Err(AutomationError::App(message)) if message.starts_with("unknown method `app.preview`") || message == "unknown tool `app.preview`" => {
++                return self.screenshot(&b, Some(max)).await;
++            }
++            Err(error) => return Ok(fail(error)),
++        };
++        let Some(data) = reply.get("base64").and_then(Value::as_str).filter(|_| reply["mimeType"] == "image/png") else {
++            return Ok(fail("Missing document preview PNG."));
++        };
++        let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
++            Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => bytes,
++            _ => return Ok(fail("Invalid document preview PNG.")),
++        };
++        if let Err(error) = check_png(bytes.len()) {
++            return Ok(fail(error));
++        }
++        Ok(png_result(&bytes, format!("flattened preview (max side {max})")))
+     }
+ 
+     #[tool(description = "Make the document at `index` active.")]
+     async fn doc_select(&self, Parameters(p): Parameters<SelectParams>) -> Result<CallToolResult, McpError> {
+         match self.headless_op(move |h| h.select(p.index)).await {
+             Some(r) => to_result(r),
+-            None => bridge_only_headless("doc_select"),
++            None => match self.bridge_client() {
++                Some(b) => to_result(b.call("app.selectDocument", json!({"index":p.index})).await),
++                None => Ok(no_backend()),
++            },
+         }
+     }
+ 
+-    #[tool(description = "Close a document (default: the active one) without saving.")]
++    #[tool(description = "Close a document (default: active). In the GUI, only the active saved tab without unsaved changes can close.")]
+     async fn doc_close(&self, Parameters(p): Parameters<DocIndex>) -> Result<CallToolResult, McpError> {
+         match self.headless_op(move |h| h.close(p.index)).await {
+             Some(r) => to_result(r),
+-            None => bridge_only_headless("doc_close"),
++            None => match self.bridge_client() {
++                Some(b) => to_result(b.call("app.closeDocument", p.index.map_or_else(|| json!({}), |index| json!({"index":index}))).await),
++                None => Ok(no_backend()),
++            },
+         }
+     }
+ 
+@@ -1204,10 +1232,6 @@ fn same_target(a: Option<&Target>, b: Option<&Target>) -> bool {
+     }
+ }
+ 
+-fn bridge_only_headless(name: &str) -> Result<CallToolResult, McpError> {
+-    Ok(fail(format!("`{name}` is only available in headless mode (in the GUI use the window/tab UI or control_call)")))
+-}
+-
+ impl PhotocraftMcp {
+     async fn run_command(&self, id: String, params: Value, wait: bool) -> Result<CallToolResult, McpError> {
+         to_result(self.step(id, params, wait, &mut Waiter::new(None), (0, 1)).await)
+diff --git a/crates/ui-egui/src/app/account_save.rs b/crates/ui-egui/src/app/account_save.rs
+index c769ff386426dceb9114f452678e06450b2e2bbb..068df516f88ead5c9ecb425416a7de064e0601ef 100644
+--- a/crates/ui-egui/src/app/account_save.rs
++++ b/crates/ui-egui/src/app/account_save.rs
+@@ -6,6 +6,7 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
+ 
+ use crate::{PhotocraftApp, dialogs::discard_ui};
+ 
++mod linked;
+ mod nested;
+ 
+ const TYPE_DRAFT: &[u8] = b"PCDRAFT1";
+@@ -159,6 +160,7 @@ impl RecoveryRevision {
+ 
+ #[derive(Default)]
+ pub(crate) struct AccountSaveState {
++    linked_job: Option<(DocId, photocraft_engine::jobs::JobId)>,
+     last_ticket: u64,
+     pending: Option<Pending>,
+     pub(super) document: Option<DocId>,
+@@ -235,7 +237,7 @@ impl PhotocraftApp {
+         Ok(())
+     }
+ 
+-    // These two synchronous account actions are for small, finished canvases.
++    // Synchronous account actions are for small, finished canvases.
+     // Never commit a person's gesture, end a text edit or wait behind a save.
+     fn account_canvas(&self, document: DocId, path: Option<&str>, args: &serde_json::Value) -> Result<(&Document, u64), String> {
+         let state = self.account_project_state().ok_or("The PhotoCraft document is unavailable")?;
+diff --git a/crates/ui-egui/src/app/account_save/linked.rs b/crates/ui-egui/src/app/account_save/linked.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dec015dee2e17616c2cbf6ff0731f300e5047274
+--- /dev/null
++++ b/crates/ui-egui/src/app/account_save/linked.rs
+@@ -0,0 +1,530 @@
++//! Synchronous MCP calls on the one PhotoCraft canvas lent by the account window.
++//! Files and window lifetime are owned by the host. Never dispatch arbitrary UI
++//! or automation methods, load an asset by path, or complete a person's gesture.
++mod files;
++
++use photocraft_doc::DocId;
++use photocraft_engine::{commands, inspect};
++use serde::Deserialize;
++use serde_json::{Value, json};
++
++use crate::PhotocraftApp;
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Request {
++    revision: String,
++    name: String,
++    arguments: Value,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Step {
++    id: String,
++    params: Option<Value>,
++    wait: Option<bool>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Batch {
++    steps: Vec<Step>,
++    stop_on_error: Option<bool>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Query {
++    id: Option<String>,
++    filter: Option<String>,
++    compact: Option<bool>,
++    enabled_only: Option<bool>,
++}
++
++// Each shape describes just the in-memory, synchronous part of a command.
++// Unknown commands, file operations, scripts, delayed jobs and modal continuations
++// cannot enter account automation through a nested batch either.
++fn fields(id: &str) -> Option<&'static [&'static str]> {
++    Some(match id {
++        "edit.undo"
++        | "edit.redo"
++        | "image.imageRotation.90cw"
++        | "image.imageRotation.90ccw"
++        | "image.imageRotation.180"
++        | "image.imageRotation.flipCanvasHorizontal"
++        | "image.imageRotation.flipCanvasVertical"
++        | "image.adjustments.invert"
++        | "image.adjustments.desaturate"
++        | "image.adjustments.equalize"
++        | "image.autoTone"
++        | "image.autoContrast"
++        | "image.autoColor"
++        | "layer.new.layerFromBackground"
++        | "layer.new.backgroundFromLayer"
++        | "layer.new.layerViaCopy"
++        | "layer.new.layerViaCut"
++        | "layer.mergeDown"
++        | "layer.mergeVisible"
++        | "layer.flattenImage"
++        | "layer.arrange.bringToFront"
++        | "layer.arrange.bringForward"
++        | "layer.arrange.sendBackward"
++        | "layer.arrange.sendToBack"
++        | "layer.groupLayers"
++        | "layer.ungroupLayers"
++        | "layer.createClippingMask"
++        | "layer.releaseClippingMask"
++        | "select.all"
++        | "select.deselect"
++        | "select.reselect"
++        | "select.inverse"
++        | "edit.transform.flipHorizontal"
++        | "edit.transform.flipVertical"
++        | "filter.blur.blur"
++        | "filter.blur.blurMore"
++        | "filter.sharpen.sharpen"
++        | "filter.sharpen.sharpenMore"
++        | "filter.sharpen.sharpenEdges" => &[],
++        "image.variables.define" => &["defs"],
++        "edit.fill" => &["contents", "color"],
++        "edit.fillBackground" | "edit.fillForeground" => &[],
++        "paint.stroke" => &["points", "color", "size", "hardness", "opacity", "flow", "erase", "seed"],
++        "layer.new.layer" => &["name", "opacity", "mode", "position"],
++        "layer.new.group" => &["name"],
++        "layer.setProps" => &["layer", "name", "opacity", "visible", "blend"],
++        "layer.select" | "layer.delete" => &["layer"],
++        "layer.duplicate" => &["layer", "name"],
++        "select.rect" => &["x", "y", "width", "height", "ellipse"],
++        "image.adjustments.brightnessContrast" => &["brightness", "contrast"],
++        "image.adjustments.threshold" => &["level"],
++        "image.adjustments.posterize" => &["levels"],
++        "image.adjustments.hueSaturation" => &["hue", "saturation", "lightness"],
++        _ => return None,
++    })
++}
++
++fn points_ok(points: &[Value]) -> bool {
++    if !(1..=128).contains(&points.len()) {
++        return false;
++    }
++    let mut last: Option<(f64, f64)> = None;
++    let mut length = 0.;
++    for point in points {
++        let Some(row) = point.as_array().filter(|row| (2..=3).contains(&row.len())) else { return false };
++        let (Some(x), Some(y)) = (row[0].as_f64(), row[1].as_f64()) else { return false };
++        if !(0.0..=4096.0).contains(&x) || !(0.0..=4096.0).contains(&y) || row.get(2).is_some_and(|v| !valid_field("opacity", v)) {
++            return false;
++        }
++        if let Some((a, b)) = last {
++            length += (a - x).hypot(b - y);
++        }
++        last = Some((x, y));
++    }
++    length <= 8192.0
++}
++
++fn valid_field(key: &str, value: &Value) -> bool {
++    match key {
++        "color" => value.as_str().and_then(|s| s.strip_prefix('#')).is_some_and(|rgb| rgb.len() == 6 && rgb.bytes().all(|b| b.is_ascii_hexdigit())),
++        "contents" => matches!(value.as_str(), Some("white" | "black" | "gray" | "foreground" | "background" | "color")),
++        "defs" => value.as_array().is_some_and(|defs| {
++            (1..=32).contains(&defs.len())
++                && defs.iter().all(|d| {
++                    d.as_object().is_some_and(|o| o.len() == 3)
++                        && d["type"] == "visibility"
++                        && valid_field("layer", &d["layer"])
++                        && valid_field("name", &d["name"])
++                })
++        }),
++        "points" => value.as_array().is_some_and(|rows| points_ok(rows)),
++        "seed" => value.as_u64().is_some_and(|v| v <= 9_007_199_254_740_991),
++        "size" => value.as_f64().is_some_and(|v| (0.5..=256.0).contains(&v)),
++        "position" => matches!(value.as_str(), Some("above" | "below")),
++        "name" | "blend" | "mode" => value.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)),
++        "visible" | "ellipse" | "erase" => value.is_boolean(),
++        "layer" => value.as_u64().is_some_and(|v| v > 0 && v <= 9_007_199_254_740_991),
++        "x" | "y" => value.as_i64().is_some_and(|n| (-4096..=4096).contains(&n)),
++        "width" | "height" => value.as_u64().is_some_and(|n| (1..=4096).contains(&n)),
++        "opacity" | "hardness" | "flow" => value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)),
++        "level" => value.as_u64().is_some_and(|n| (1..=255).contains(&n)),
++        "levels" => value.as_u64().is_some_and(|n| (2..=255).contains(&n)),
++        "hue" => value.as_f64().is_some_and(|v| v.abs() <= 180.0),
++        "saturation" | "lightness" => value.as_f64().is_some_and(|v| v.abs() <= 100.0),
++        "brightness" => value.as_f64().is_some_and(|v| v.abs() <= 150.0),
++        "contrast" => value.as_f64().is_some_and(|v| (-50.0..=100.0).contains(&v)),
++        _ => false,
++    }
++}
++
++impl Step {
++    fn checked(self) -> Result<(String, Value), String> {
++        let keys = fields(&self.id).ok_or("Use a command returned by command_list for this canvas.")?;
++        let params = self.params.unwrap_or_else(|| json!({}));
++        let args = params.as_object().ok_or("Expected a command parameter object.")?;
++        if self.wait == Some(false)
++            || commands::find(&self.id).is_none()
++            || !args.iter().all(|(k, v)| keys.contains(&k.as_str()) && valid_field(k, v))
++            || self.id == "image.variables.define" && !args.contains_key("defs")
++            || self.id == "paint.stroke" && !args.contains_key("points")
++            || self.id == "edit.fill" && args.get("contents").is_some_and(|v| v != "color") && args.contains_key("color")
++            || self.id == "layer.select" && !args.contains_key("layer")
++            || self.id == "layer.setProps" && !args.keys().any(|k| k != "layer")
++            || self.id == "select.rect" && !["x", "y", "width", "height"].iter().all(|key| args.contains_key(*key))
++        {
++            return Err("Unsupported PhotoCraft command arguments. Inspect command_list first.".into());
++        }
++        Ok((self.id, params))
++    }
++}
++
++// Do not change the current tool until every field is validated. This is a
++// small projection of the desktop controls bound to the account canvas.
++fn linked_ui_set(app: &mut PhotocraftApp, args: &Value) -> Result<Value, String> {
++    use crate::Tool;
++    let fields = args["fields"].as_object().filter(|o| !o.is_empty()).ok_or("Expected fields.")?;
++    let tool = match fields.get("tool") {
++        Some(v) => match v.as_str() {
++            Some("brush") => Some(Tool::Brush),
++            Some("pencil") => Some(Tool::Pencil),
++            Some("eraser") => Some(Tool::Eraser),
++            Some("move") => Some(Tool::Move),
++            _ => return Err("Choose brush, pencil, eraser or move.".into()),
++        },
++        None => None,
++    };
++    if !fields.iter().all(|(k, v)| match k.as_str() {
++        "tool" => true,
++        "brushSize" => valid_field("size", v),
++        "zoom" => v.as_f64().is_some_and(|n| (0.05..=32.0).contains(&n)),
++        "fit" => v == true,
++        _ => false,
++    }) || fields.contains_key("zoom") && fields.contains_key("fit")
++    {
++        return Err("Use tool, brushSize, zoom or fit.".into());
++    }
++    let index = app.session.active_index().ok_or("No active document.")?;
++    let doc = &app.session.documents()[index].doc;
++    let size = craft::behavior::kurbo::Size::new(f64::from(doc.size.width), f64::from(doc.size.height));
++    if app.ui.views.get(index).is_none() {
++        return Err("Wait for the canvas to be visible.".into());
++    }
++    if let Some(tool) = tool {
++        crate::tool_memory::select(app, tool);
++        crate::paint_mouse::sync_tool_brush(app);
++    }
++    if let Some(v) = fields.get("brushSize") {
++        app.run("tools.setBrush", json!({"brush":{"size":v}}))?;
++    }
++    let view = &mut app.ui.views[index];
++    if let Some(z) = fields.get("zoom").and_then(Value::as_f64) {
++        view.zoom_animating = false;
++        view.zoom_anchor = None;
++        view.zoom = craft::behavior::canvas::ZoomScheme::PHOTOSHOP.clamp(z, size) as f32;
++        view.clear_pending();
++    } else if fields.contains_key("fit") {
++        view.zoom_animating = false;
++        view.zoom_anchor = None;
++        view.clear_pending();
++        view.place(craft::ui::canvas::ViewCommands::FitOnScreen);
++    }
++    Ok(json!({"tool":format!("{:?}",app.ui.tool),"zoom":app.current_zoom()}))
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct PointerEvent {
++    kind: String,
++    x: f64,
++    y: f64,
++    pressure: Option<f32>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Gesture {
++    events: Vec<PointerEvent>,
++    button: Option<String>,
++}
++
++// Use the same tool host, pen samples and per-document coordinates as native
++// ui.pointer. Only one bounded press, motion and release may be queued, so a
++// cancelled request never leaves the human holding a synthetic mouse button.
++fn linked_pointer(app: &PhotocraftApp, args: Value) -> Result<Value, String> {
++    use crate::Tool;
++    use craft::behavior::{PointerButton, PointerSample, kurbo::Point};
++    use craft::ui::canvas::{ToolHost, ToolInput};
++    let invalid = "Send a complete left-button brush gesture in document coordinates.";
++    let Gesture { events, button } = serde_json::from_value(args).map_err(|_| invalid)?;
++    if !(2..=128).contains(&events.len())
++        || button.as_deref().is_some_and(|b| b != "left")
++        || !matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser)
++        || !app.linked_pointer_idle()
++    {
++        return Err(invalid.into());
++    }
++    let ctx = app.ctx();
++    let index = app.session.active_index().ok_or(invalid)?;
++    let canvas = crate::canvas::document_display::CanvasHost::primary(app, index).canvas_id();
++    let view = ToolHost::shown_space(ctx, canvas).ok_or("Show the canvas before using the pointer.")?.view;
++    let size = app.session.documents()[index].doc.size;
++    let mut inputs = Vec::with_capacity(events.len());
++    let mut length = 0.0;
++    for (i, step) in events.iter().enumerate() {
++        let pressure = step.pressure.unwrap_or(1.);
++        let xy = Point::new(step.x, step.y);
++        let at = view.to_screen(xy);
++        if !(0.0..f64::from(size.width)).contains(&step.x)
++            || !(0.0..f64::from(size.height)).contains(&step.y)
++            || !at.x.is_finite()
++            || !at.y.is_finite()
++            || !(0.0..=1.0).contains(&pressure)
++        {
++            return Err(invalid.into());
++        }
++        if i > 0 {
++            length += (step.x - events[i - 1].x).hypot(step.y - events[i - 1].y);
++            if length > 8192. {
++                return Err(invalid.into());
++            }
++        }
++        let sample = PointerSample::new(pressure);
++        let input = match step.kind.as_str() {
++            "down" if i == 0 => ToolInput::down(PointerButton::Primary, at).sample(sample),
++            "move" if i > 0 && i + 1 < events.len() => ToolInput::moved(at).sample(sample),
++            "up" if i + 1 == events.len() => ToolInput::up(at),
++            _ => return Err(invalid.into()),
++        };
++        inputs.push(input);
++    }
++    for input in inputs {
++        ToolHost::inject(ctx, canvas, input);
++    }
++    ctx.request_repaint();
++    Ok(json!({"events":events.len()}))
++}
++
++impl PhotocraftApp {
++    pub fn linked_pointer_idle(&self) -> bool {
++        craft::ui::runtime::windows::WindowHost::of(self.ctx()).injected_idle()
++    }
++
++    pub fn finish_linked_pointer(&self, document: DocId, path: Option<&str>, before: &Value) -> Result<Value, String> {
++        let state = self.account_project_state().filter(|s| s.document == document).ok_or("The canvas closed.")?;
++        let next = state.revision.to_string();
++        self.account_canvas(document, path, &json!({"revision":next}))?;
++        if before["revision"] == next {
++            return Err("This stroke made no document change. Inspect the active tool and layer.".into());
++        }
++        Ok(json!({"revision":next,"result":before["result"]}))
++    }
++
++    fn linked_ui(&self) -> Result<Value, String> {
++        let live = self.session.active().ok_or("No open canvas.")?;
++        Ok(json!({"tool":format!("{:?}",self.ui.tool),"session":inspect::session(&self.session),"zoom":self.current_zoom(),
++            "canUndo":live.history.can_undo(),"canRedo":live.history.can_redo(),"activeLayer":live.active_layer.map(|layer|layer.0)}))
++    }
++
++    /// Check both ends of a frame capture. A revision change invalidates the
++    /// capture even if the next frame still shows the same document.
++    pub fn verify_linked_canvas(&self, document: DocId, path: Option<&str>, args: &Value) -> Result<(), String> {
++        self.account_canvas(document, path, args).map(|_| ())
++    }
++
++    /// Capture the exact reviewed canvas for a conditional account save. Unlike
++    /// the end-session command, this must never commit an unfinished human edit.
++    pub fn begin_linked_save(&mut self, document: DocId, path: Option<&str>, revision: u64, destination: &str) -> Result<(), String> {
++        super::validate_path(destination)?;
++        self.account_canvas(document, path, &json!({"revision":revision.to_string()}))?;
++        let settings = self.save_settings();
++        self.write_document(destination.to_owned(), &settings, false).map(|_| ())
++    }
++
++    fn linked_command_list(&self, query: Query) -> Value {
++        let mut rows = Vec::new();
++        for command in commands::command_specs() {
++            let keys = if command.id == "file.placeEmbedded" {
++                &["path", "center", "fit", "scale"][..]
++            } else if let Some(keys) = fields(command.id) {
++                keys
++            } else {
++                continue;
++            };
++            if query.id.as_ref().is_some_and(|id| id != command.id) {
++                continue;
++            }
++            let reason = (command.enabled)(&self.session).err();
++            if reason.is_some() && query.enabled_only == Some(true) {
++                continue;
++            }
++            let mut row = commands::list_entry(&self.session, command, reason);
++            if query.filter.as_ref().is_some_and(|q| !commands::list_entry_matches(&row, q)) {
++                continue;
++            }
++            if query.compact == Some(true) {
++                row = json!({"id":command.id,"label":row["label"],"enabled":row["enabled"]});
++            } else {
++                row["accountParameters"] = json!(keys);
++                if command.id == "file.placeEmbedded" {
++                    row["accountUsage"] = json!("Single command_run only. Use a /workspace/ PNG and scale in percent. wait=false starts a cancellable job.");
++                }
++            }
++            rows.push(row);
++        }
++        Value::Array(rows)
++    }
++
++    fn linked_step(&mut self, id: &str, params: Value) -> Result<Value, String> {
++        let command = commands::find(id).ok_or("No such PhotoCraft command.")?;
++        (command.enabled)(&self.session)?;
++        let prior = std::mem::replace(&mut self.programmatic_playback, true);
++        let result = self.run(id, params);
++        self.programmatic_playback = prior;
++        result
++    }
++
++    // A running job makes account_canvas correctly refuse edits. Status
++    // and cancellation are the only operations allowed through that barrier.
++    // The writer also records the id it received, so another link cannot
++    // adopt jobs from the same window, even on the very same revision.
++    fn linked_job_request(&mut self, document: DocId, path: Option<&str>, revision: &str, cancel: Option<u64>) -> Result<Value, String> {
++        let invalid = "Inspect the current canvas and the job started by this link.";
++        let state = self.account_project_state().ok_or(invalid)?;
++        let live = self.session.active().ok_or(invalid)?;
++        if state.document != document
++            || live.doc.id != document
++            || live.path.as_deref() != path
++            || state.revision.to_string() != revision
++            || !state.capturable
++            || state.unfinished_edit
++            || self.session.documents().len() != 1
++            || self.saving()
++            || self.file_dialog_open()
++            || self.discard.is_some()
++        {
++            return Err(invalid.into());
++        }
++        let own = self.account_save.linked_job.filter(|(doc, _)| *doc == document).map(|(_, id)| id);
++        let result = if let Some(id) = cancel {
++            let job = own.filter(|key| key.0 == id).ok_or(invalid)?;
++            let record = self
++                .session
++                .jobs_with_recent()
++                .into_iter()
++                .find(|r| r.id == job && r.document == Some(document) && r.command == "file.placeEmbedded")
++                .ok_or(invalid)?;
++            if record.state == "running" {
++                self.session.execute("jobs.cancel", json!({"job":id})).map_err(|e| e.to_string())?
++            } else {
++                json!({"cancelled":0,"state":record.state})
++            }
++        } else {
++            let jobs: Vec<_> = self
++                .session
++                .jobs_with_recent()
++                .into_iter()
++                .filter(|r| Some(r.id) == own && r.document == Some(document) && r.command == "file.placeEmbedded")
++                .collect();
++            json!({"jobs":jobs})
++        };
++        self.ctx().request_repaint();
++        Ok(json!({"revision":revision,"result":result}))
++    }
++
++    /// The host checks the owner, focus, command, arguments and lifetime at
++    /// admission. Check document and revision again at the actual point of use.
++    pub fn execute_linked_tool(&mut self, document: DocId, path: Option<&str>, packet: Value) -> Result<Value, String> {
++        let invalid = "The PhotoCraft tool arguments are invalid.";
++        let Request { revision, name, arguments: args } = serde_json::from_value(packet).map_err(|_| invalid)?;
++        let obj = args.as_object().ok_or(invalid)?;
++        if name == "jobs_list" && obj.is_empty()
++            || name == "control_call" && (args == json!({"method":"jobs.list"}) || args == json!({"method":"jobs.list","params":{}}))
++        {
++            return self.linked_job_request(document, path, &revision, None);
++        }
++        if name == "jobs_cancel" && obj.len() == 1 {
++            return self.linked_job_request(document, path, &revision, Some(args["job"].as_u64().ok_or(invalid)?));
++        }
++        self.account_canvas(document, path, &json!({"revision":revision}))?;
++        let result = match name.as_str() {
++            "session_list" if obj.is_empty() => inspect::session(&self.session),
++            "doc_inspect" if obj.is_empty() || args == json!({"index":0}) => inspect::document(self.session.active().ok_or("No open canvas.")?),
++            "doc_select" if args == json!({"index":0}) && self.session.active_index() == Some(0) => {
++                self.run("document.activate", json!({"document":0}))?;
++                inspect::session(&self.session)
++            }
++            "ui_inspect" if obj.is_empty() => self.linked_ui()?,
++            "doc_close" if (obj.is_empty() || args == json!({"index":0})) && path.is_some() => {
++                let state = self.account_project_state().ok_or(invalid)?;
++                if state.dirty {
++                    return Err("Save changes before closing the linked project.".into());
++                }
++                json!({"readyToClose":true})
++            }
++            "ui_set" if obj.len() == 1 => linked_ui_set(self, &args)?,
++            "ui_pointer" => linked_pointer(self, args)?,
++            "control_call" if obj.keys().all(|k| k == "method" || k == "params") && obj.get("params").is_none_or(|p| p == &json!({})) => {
++                match args["method"].as_str() {
++                    Some("ui.inspect") => self.linked_ui()?,
++                    Some("engine.commands") => self.linked_command_list(serde_json::from_value(json!({})).map_err(|_| invalid)?),
++                    _ => return Err(invalid.into()),
++                }
++            }
++            "command_list" => self.linked_command_list(serde_json::from_value(args).map_err(|_| invalid)?),
++            "command_run" => {
++                let step: Step = serde_json::from_value(args).map_err(|_| invalid)?;
++                let (id, params) = step.checked()?;
++                self.linked_step(&id, params)?
++            }
++            "command_batch" => {
++                let batch: Batch = serde_json::from_value(args).map_err(|_| invalid)?;
++                if !(1..=16).contains(&batch.steps.len()) {
++                    return Err("Use one to sixteen commands per batch.".into());
++                }
++                // Validate the scope of *all* steps before the first edit. Engine
++                // preconditions can change after each step, just as on desktop.
++                let steps = batch.steps.into_iter().map(Step::checked).collect::<Result<Vec<_>, _>>()?;
++                let mut results = Vec::new();
++                let mut failed = 0usize;
++                for (id, params) in steps {
++                    match self.linked_step(&id, params) {
++                        Ok(value) => results.push(json!({"ok":true,"result":value})),
++                        Err(error) => {
++                            failed += 1;
++                            results.push(json!({"ok":false,"error":error}));
++                            if batch.stop_on_error.unwrap_or(true) {
++                                break;
++                            }
++                        }
++                    }
++                }
++                json!({"completed":results.len()-failed,"failed":failed,"results":results})
++            }
++            "ui_menu_invoke" if obj.len() == 1 => {
++                let id = args["id"].as_str().ok_or(invalid)?;
++                if !matches!(
++                    id,
++                    "edit.undo"
++                        | "edit.redo"
++                        | "image.imageRotation.90cw"
++                        | "image.imageRotation.90ccw"
++                        | "image.imageRotation.180"
++                        | "image.imageRotation.flipCanvasHorizontal"
++                        | "image.imageRotation.flipCanvasVertical"
++                        | "select.all"
++                        | "select.deselect"
++                        | "select.inverse"
++                ) || !crate::menus::is_enabled(self, id)
++                {
++                    return Err("That menu action is unavailable in this canvas.".into());
++                }
++                let ctx = self.ctx().clone();
++                crate::menus::invoke(self, &ctx, id, json!({}))?
++            }
++            _ => return Err(invalid.into()),
++        };
++        let state = self.account_project_state().filter(|s| s.document == document).ok_or("The canvas changed during the call.")?;
++        self.ctx().request_repaint();
++        Ok(json!({"revision":state.revision.to_string(),"result":result}))
++    }
++}
+diff --git a/crates/ui-egui/src/app/account_save/linked/files.rs b/crates/ui-egui/src/app/account_save/linked/files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1ae38eeacb67314b732dc810015c329ef820286
+--- /dev/null
++++ b/crates/ui-egui/src/app/account_save/linked/files.rs
+@@ -0,0 +1,215 @@
++//! The host resolves one versioned account read and verifies each create-only
++//! write. No path in a tool request is passed to the engine as a local path.
++use super::{Request, Step, valid_field};
++use crate::PhotocraftApp;
++use photocraft_doc::{DocId, Document, VarKind};
++use photocraft_engine::jobs::Started;
++use photocraft_engine::{EngineError, file_cmds, smart_cmds};
++use serde_json::{Value, json};
++
++const INVALID: &str = "Use a supported file, the linked document and an exact /workspace/ path.";
++const LIMIT: &str = "Export up to 16 PNG files, 16 megapixels and 64 MiB in total.";
++const MAX_IMAGE: usize = 16 * 1024 * 1024;
++const MAX_FILES: usize = 16;
++
++fn workspace(value: &Value) -> Result<&str, String> {
++    let path = value.as_str().and_then(|s| s.strip_prefix("/workspace/")).ok_or(INVALID)?;
++    if path.len() > 2048
++        || path.contains(['\\', ':'])
++        || path.chars().any(char::is_control)
++        || path.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.trim() != p || p.len() > 255)
++    {
++        return Err(INVALID.into());
++    }
++    Ok(path)
++}
++
++// The account host checks the entire PNG chunk stream before sending it. Bound
++// the dimensions independently here, before handing bytes to either decoder.
++fn png_size(bytes: &[u8]) -> Result<(u32, u32), String> {
++    if bytes.len() > MAX_IMAGE || bytes.len() < 45 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") || bytes[24] != 8 || !matches!(bytes[25], 2 | 6) {
++        return Err(INVALID.into());
++    }
++    let width = u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| INVALID)?);
++    let height = u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| INVALID)?);
++    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || width * height > 4194304 {
++        return Err(INVALID.into());
++    }
++    Ok((width, height))
++}
++
++fn safe_vars(doc: &Document) -> Result<(), String> {
++    let defs = &doc.variables.defs;
++    if defs.is_empty() || defs.len() > 32 || defs.iter().any(|def| matches!(def.kind, VarKind::PixelReplacement { .. })) {
++        return Err("Define up to 32 text or visibility variables first. Replacement paths are unavailable.".into());
++    }
++    Ok(())
++}
++
++fn options(args: &Value, keys: &[&str]) -> bool {
++    args.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str()) || k == "index" && o[k] == 0))
++}
++
++#[derive(Default)]
++struct Outputs {
++    sizes: Vec<usize>,
++    names: Vec<String>,
++    bytes: Vec<u8>,
++}
++impl Outputs {
++    fn push(&mut self, name: &str, data: &[u8], pixels: u64) -> Result<(), EngineError> {
++        if self.sizes.len() >= MAX_FILES
++            || pixels * (self.sizes.len() + 1) as u64 > 16 * 1024 * 1024
++            || data.len() > 20 * 1024 * 1024
++            || self.bytes.len() + data.len() > 64 * 1024 * 1024
++        {
++            return Err(EngineError::Other(LIMIT.into()));
++        }
++        if name.starts_with('.')
++            || name.contains(['/', '\\', ':'])
++            || name.chars().any(char::is_control)
++            || !name.ends_with(".png")
++            || self.names.iter().any(|n| n.eq_ignore_ascii_case(name))
++            || !data.starts_with(b"\x89PNG\r\n\x1a\n")
++        {
++            return Err(EngineError::Other("Check the PNG output names.".into()));
++        }
++        self.bytes.extend_from_slice(data);
++        self.sizes.push(data.len());
++        self.names.push(name.to_owned());
++        Ok(())
++    }
++}
++
++impl PhotocraftApp {
++    /// Place or replace embedded PNG bytes, or parse an account CSV. These are
++    /// the headless workspace command bodies, including their undo records.
++    pub fn import_linked_file(&mut self, document: DocId, path: Option<&str>, packet: Value, bytes: Vec<u8>) -> Result<Value, String> {
++        let Request { revision, name, arguments: args } = serde_json::from_value(packet).map_err(|_| INVALID)?;
++        let (doc, _) = self.account_canvas(document, path, &json!({"revision":revision}))?;
++        // command_run(wait=false) is the native non-blocking command form.
++        // Limit this to the cooperative, byte-backed Place Embedded command.
++        let (tool, args, background) = if name == "command_run" {
++            let step: Step = serde_json::from_value(args).map_err(|_| INVALID)?;
++            if step.id != "file.placeEmbedded" {
++                return Err(INVALID.into());
++            }
++            ("doc_place", step.params.ok_or(INVALID)?, step.wait == Some(false))
++        } else {
++            (name.as_str(), args, false)
++        };
++        let leaf = workspace(&args["path"])?.rsplit('/').next().ok_or(INVALID)?;
++        let ext = file_cmds::extension(leaf);
++        let result = match tool {
++            "doc_place" if ext.as_deref() == Some("png") && options(&args, &["path", "center", "fit", "scale"]) => {
++                let (width, height) = png_size(&bytes)?;
++                if args
++                    .get("center")
++                    .is_some_and(|v| !v.as_array().is_some_and(|p| p.len() == 2 && p.iter().all(|i| i.as_f64().is_some_and(|v| v.abs() <= 4096.0))))
++                    || args.get("fit").is_some_and(|v| !v.is_boolean())
++                    || (args.get("scale").is_some() && args.get("fit").is_some())
++                {
++                    return Err(INVALID.into());
++                }
++                if let Some(scale) = args.get("scale") {
++                    let factor = scale.as_f64().ok_or(INVALID)? / 100.0;
++                    let w = (f64::from(width) * factor).ceil();
++                    let h = (f64::from(height) * factor).ceil();
++                    if !(0.01..=16.0).contains(&factor) || w > 4096.0 || h > 4096.0 || w * h > 4194304.0 {
++                        return Err(INVALID.into());
++                    }
++                }
++                let mut params = args.clone();
++                if let Some(map) = params.as_object_mut() {
++                    map.remove("path");
++                    map.remove("index");
++                }
++                if background {
++                    self.session.start_place_bytes(leaf, bytes, None, params).map(|started| match started {
++                        Started::Done(value) => value,
++                        Started::Job(job) => {
++                            self.account_save.linked_job = Some((document, job));
++                            json!({"job":job.0})
++                        }
++                    })
++                } else {
++                    file_cmds::place_bytes(&mut self.session, leaf, bytes, None, &params)
++                }
++            }
++            "doc_replace_smart_object" if ext.as_deref() == Some("png") && options(&args, &["path", "layer"]) && valid_field("layer", &args["layer"]) => {
++                png_size(&bytes)?;
++                smart_cmds::replace_contents_from_bytes(&mut self.session, &json!({"layer":args["layer"]}), leaf, bytes)
++            }
++            "doc_import_data_sets" if ext.as_deref() == Some("csv") && options(&args, &["path", "delimiter"]) => {
++                safe_vars(doc)?;
++                if bytes.is_empty() || bytes.len() > 256 * 1024 {
++                    return Err(INVALID.into());
++                }
++                let text = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
++                let delimiter = args.get("delimiter").map_or(Some(","), Value::as_str);
++                if !matches!(delimiter, Some("," | ";" | "\t"))
++                    || text.contains('\0')
++                    || !(2..=17).contains(&text.lines().filter(|row| !row.trim().is_empty()).count())
++                {
++                    return Err("Use a UTF-8 CSV with a header and 1 to 16 single-line rows.".into());
++                }
++                photocraft_engine::import_data_sets_text(&mut self.session, text, &json!({"delimiter":delimiter}))
++            }
++            _ => return Err(INVALID.into()),
++        }
++        .map_err(|e| e.to_string())?;
++        let state = self.account_project_state().filter(|s| s.document == document).ok_or("The canvas changed during the import.")?;
++        self.ctx().request_repaint();
++        Ok(json!({"revision":state.revision.to_string(),"result":result}))
++    }
++
++    /// Finish the whole native export before the host tries any writes. The
++    /// split points and unique leaf names are checked again by the recipient.
++    pub fn export_linked_files(&self, document: DocId, path: Option<&str>, packet: Value) -> Result<(Value, Vec<u8>), String> {
++        let Request { revision, name, arguments: args } = serde_json::from_value(packet).map_err(|_| INVALID)?;
++        let (doc, _) = self.account_canvas(document, path, &json!({"revision":revision}))?;
++        workspace(&args["dir"])?;
++        if args.get("format").is_some_and(|v| v != "png") {
++            return Err(INVALID.into());
++        }
++        let pixels = doc.size.area();
++        let mut out = Outputs::default();
++        let write = |name: &str, bytes: &[u8]| out.push(name, bytes, pixels);
++        let report = match name.as_str() {
++            "doc_export_layers" if options(&args, &["dir", "format", "prefix", "visible_only"]) => {
++                let mut params = json!({"format":"png"});
++                if let Some(v) = args.get("prefix") {
++                    if !valid_field("name", v) || v.as_str().is_some_and(|s| s.contains(['/', '\\', ':']) || s.starts_with('.')) {
++                        return Err(INVALID.into());
++                    }
++                    params["prefix"] = v.clone();
++                }
++                if let Some(v) = args.get("visible_only") {
++                    if !v.is_boolean() {
++                        return Err(INVALID.into());
++                    }
++                    params["visibleOnly"] = v.clone();
++                }
++                let report = file_cmds::export_layers_report_with(&self.session, &params, write).map_err(|e| e.to_string())?;
++                json!({"count":report.files.len(),"files":report.files,"skipped":report.skipped})
++            }
++            "doc_export_data_sets" if options(&args, &["dir", "format"]) => {
++                safe_vars(doc)?;
++                let count = doc.variables.data_sets.len();
++                if !(1..=MAX_FILES).contains(&count) || pixels * count as u64 > 16 * 1024 * 1024 {
++                    return Err(LIMIT.into());
++                }
++                let report = photocraft_engine::export_data_sets_report_with(&self.session, &json!({"format":"png"}), write).map_err(|e| e.to_string())?;
++                if report.files.len() != count || report.stopped.is_some() || !report.skipped.is_empty() {
++                    return Err("Check the data sets before exporting.".into());
++                }
++                report.json(report.files.clone())
++            }
++            _ => return Err(INVALID.into()),
++        };
++        if out.names.is_empty() || report["files"] != json!(out.names) || report.to_string().len() > 16384 {
++            return Err("Check the export file list.".into());
++        }
++        Ok((json!({"revision":revision,"result":report,"lengths":out.sizes}), out.bytes))
++    }
++}
+diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
+index 94ac60012b4724e287a07bc280c232bfc8358b98..3ce790d7c6bf7acd23c3df310805d3d49224a2b5 100644
+--- a/crates/ui-egui/src/control.rs
++++ b/crates/ui-egui/src/control.rs
+@@ -86,6 +86,7 @@ fn run_waiting(app: &mut PhotocraftApp, wait: bool, run: impl FnOnce(&mut Photoc
+ /// The methods that only hand the window input (it reaches a region as a hand's does) or only read: every other method
+ /// may change what a settling region shows, so it counts as a command run (`PhotocraftApp::commands_run`).
+ const INPUT_OR_READ: &[&str] = &[
++    "app.preview",
+     "engine.commands",
+     "jobs.list",
+     "ui.capsLock",
+@@ -131,6 +132,9 @@ mod pointer_color_picker_sample_tests;
+ mod tests;
+ 
+ pub(super) const METHODS: &[&str] = &[
++    "app.closeDocument",
++    "app.preview",
++    "app.selectDocument",
+     "app.open",
+     "app.quit",
+     "app.save",
+diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
+index 1d252fa55a742b75b8bb97d37d98951b799f597f..a2d96d8940bebdf6160970dd3cf8596682f4f866 100644
+--- a/crates/ui-egui/src/control/dispatch.rs
++++ b/crates/ui-egui/src/control/dispatch.rs
+@@ -1594,10 +1594,75 @@ fn parse_pointer_event(i: usize, e: &Value) -> std::result::Result<PointerStep,
+ 
+ // ---- the application: open, save, quit ----
+ 
++// These checks and the operation share the same UI pass. A separate "inspect"
++// followed by "close" over the bridge could discard an intervening human edit.
++fn document_action(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Result<Value, String> {
++    let select = method == "app.selectDocument";
++    let command = if select { "document.activate" } else { "file.close" };
++    if !crate::menus::allows(app, &CommandRef::new(command))
++        || app.account_edit_in_progress(true)
++        || app.saving()
++        || app.file_dialog_open()
++        || app.discard.is_some()
++        || !app.session.jobs().is_empty()
++    {
++        return Err("Finish the active PhotoCraft operation before switching documents.".into());
++    }
++    let Some(obj) = p.as_object().filter(|obj| obj.keys().all(|k| k == "index")) else { return Err("Expected a document index.".into()) };
++    let index = match obj.get("index") {
++        Some(n) => n.as_u64().and_then(|i| usize::try_from(i).ok()),
++        None if !select => app.session.active_index(),
++        _ => None,
++    }
++    .ok_or("Expected a document index.")?;
++    let tab = app.session.documents().get(index).ok_or("No document at that index.")?;
++    if select {
++        app.run(command, json!({"document":index}))?;
++        app.jobs.focus = None;
++        app.ui.chrome.home = None;
++    } else {
++        if app.session.active_index() != Some(index) || tab.is_dirty() || tab.path.is_none() {
++            return Err("Only the active saved document can be closed. Save any changes first.".into());
++        }
++        let previous = tab.doc.id;
++        crate::menus::invoke(app, ctx, command, json!({}))?;
++        if app.session.documents().iter().any(|d| d.doc.id == previous) {
++            return Err("The document is still open. Check PhotoCraft.".into());
++        }
++    }
++    ctx.request_repaint();
++    Ok(photocraft_engine::inspect::session(&app.session))
++}
++
++// Match the headless CPU compositor and avoid including window contents, panels,
++// or transient prompts in a request for the flattened document.
++fn document_preview(app: &PhotocraftApp, p: &Value) -> Result<Value, String> {
++    use base64::Engine as _;
++    if !p.as_object().is_some_and(|obj| obj.len() == 1) {
++        return Err("Expected maxSide.".into());
++    }
++    let side = u64_param(p, "maxSide").filter(|v| *v <= 2048).ok_or("Use a preview size up to 2048.")? as u32;
++    let doc = &app.session.active().ok_or("No active document.")?.doc;
++    let side = if side == 0 { doc.size.width.max(doc.size.height) } else { side };
++    if side > 2048 {
++        return Err("Request a smaller preview.".into());
++    }
++    let pixels = photocraft_compose::thumbnail(doc, side.max(1));
++    let image = photocraft_codecs::Image::from_u8(pixels.width, pixels.height, photocraft_codecs::ChannelLayout::Rgba, pixels.pixels)
++        .map_err(|error| error.to_string())?;
++    let bytes = photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &Default::default()).map_err(|error| error.to_string())?;
++    if bytes.len() > 5 << 20 {
++        return Err("Request a smaller preview.".into());
++    }
++    Ok(json!({"mimeType":"image/png","base64":base64::engine::general_purpose::STANDARD.encode(bytes)}))
++}
++
+ /// The application-level control methods: open, save and quit.
+ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRequest) -> Option<Reply> {
+     let p = &req.params;
+     Some(match req.method.as_str() {
++        "app.preview" => Reply::from_result(document_preview(app, p)),
++        "app.selectDocument" | "app.closeDocument" => Reply::from_result(document_action(app, ctx, &req.method, p)),
+         "app.open" => match str_param(p, "path") {
+             Some(path) => match p.get("approveHighMemory") {
+                 None | Some(Value::Null) => app_open(app, path, false),
+diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
+index 2bf48435155eb7776df8b976f31112a597127729..ba832e7945d979aea82af976597ccfbc442a655d 100644
+--- a/crates/ui-egui/src/control/tests.rs
++++ b/crates/ui-egui/src/control/tests.rs
+@@ -2443,3 +2443,27 @@ fn the_unsaved_changes_prompt_is_listed_as_discard_and_answered_by_that_id() {
+     crate::canvas::testing::frame(&mut app);
+     assert!(app.session.documents().is_empty(), "Don't Save closed the document");
+ }
++
++#[test]
++fn desktop_mcp_select_preview_and_close_preserve_unfinished_documents() {
++    use base64::Engine as _;
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    let ctx = app.ctx().clone();
++    for width in [36, 48] {
++        app.run("file.new", json!({"width":width,"height":24})).unwrap();
++    }
++    let change = call(&mut app, &ctx, "app.selectDocument", json!({"index":0}));
++    assert_eq!(change["ok"], true, "{change}");
++    assert_eq!(app.session.active_index(), Some(0));
++    let response = call(&mut app, &ctx, "app.preview", json!({"maxSide":18}));
++    let png = base64::engine::general_purpose::STANDARD.decode(response["result"]["base64"].as_str().unwrap()).unwrap();
++    assert_eq!(photocraft_codecs::decode(&png).unwrap().dimensions(), (18, 12));
++    assert_eq!(call(&mut app, &ctx, "app.preview", json!({"maxSide":2049}))["ok"], false);
++    assert_eq!(call(&mut app, &ctx, "app.selectDocument", json!({"index":8}))["ok"], false);
++    assert_eq!(call(&mut app, &ctx, "app.closeDocument", json!({}))["ok"], false);
++    app.run("layer.new.layer", json!({"name":"Human edit"})).unwrap();
++    assert_eq!(call(&mut app, &ctx, "app.closeDocument", json!({"index":0}))["ok"], false);
++    assert_eq!(call(&mut app, &ctx, "app.closeDocument", json!({"index":1}))["ok"], false);
++    assert_eq!(app.session.documents().len(), 2);
++    assert_eq!(app.session.active_index(), Some(0));
++}
+diff --git a/crates/ui-egui/src/save_identity_tests.rs b/crates/ui-egui/src/save_identity_tests.rs
+index 787993f4cd7cacecdc099c535083fe894610d4ba..3ad7f0225a488051728bd138f53a806784e9ab1f 100644
+--- a/crates/ui-egui/src/save_identity_tests.rs
++++ b/crates/ui-egui/src/save_identity_tests.rs
+@@ -874,3 +874,153 @@ fn account_canvas_blocks_an_oversized_side_before_edit_or_encoding() {
+     let state = editor.account_project_state().unwrap();
+     assert_account_canvas_blocked(&mut editor, state.document, None, json!({"revision":state.revision.to_string()}));
+ }
++
++#[test]
++fn the_linked_photo_tools_observe_native_edits_and_refuse_stale_or_out_of_scope_batches() {
++    let mut editor = app();
++    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
++    let state = editor.account_project_state().unwrap();
++    let id = state.document;
++    let revision = state.revision.to_string();
++    let call = |rev: &str, name: &str, args: serde_json::Value| json!({"revision":rev,"name":name,"arguments":args});
++    let list = editor.execute_linked_tool(id, None, call(&revision, "command_list", json!({"id":"layer.new.layer"}))).unwrap();
++    assert_eq!(list["result"][0]["id"], "layer.new.layer");
++    let initial = editor.execute_linked_tool(id, None, call(&revision, "doc_inspect", json!({}))).unwrap();
++    let steps = json!([{"id":"layer.new.layer","params":{"name":"Agent sky"}},{"id":"file.closeAll"}]);
++    assert!(editor.execute_linked_tool(id, None, call(&revision, "command_batch", json!({"steps":steps}))).is_err());
++    assert_eq!(editor.execute_linked_tool(id, None, call(&revision, "doc_inspect", json!({}))).unwrap(), initial);
++    let change = call(&revision, "command_run", steps[0].clone());
++    assert!(editor.execute_linked_tool(id, Some("Pictures/Other.pcraft"), change.clone()).is_err());
++    let edited = editor.execute_linked_tool(id, None, change.clone()).unwrap();
++    assert_ne!(edited["revision"], revision);
++    assert!(editor.execute_linked_tool(id, None, change).is_err());
++    assert!(editor.session.active().unwrap().doc.walk().into_iter().any(|(_, _, l)| l.name == "Agent sky"));
++    editor.run("edit.undo", json!({})).unwrap();
++    assert!(!editor.session.active().unwrap().doc.walk().into_iter().any(|(_, _, l)| l.name == "Agent sky"));
++    let redo = call(&identity(&editor).2.to_string(), "command_batch", json!({"steps":[{"id":"edit.redo"},{"id":"image.imageRotation.flipCanvasVertical"}]}));
++    let done = editor.execute_linked_tool(id, None, redo).unwrap();
++    assert_eq!(done["result"]["failed"], 0, "{done}");
++    assert_eq!(done["result"]["completed"], 2);
++    assert!(editor.session.active().unwrap().doc.walk().into_iter().any(|(_, _, l)| l.name == "Agent sky"));
++    let current = identity(&editor).2.to_string();
++    for bad in [
++        json!({"id":"file.open"}),
++        json!({"id":"layer.new.layer","params":{"path":"Other"}}),
++        json!({"id":"edit.undo","wait":false}),
++        json!({"id":"edit.undo","params":{"document":1}}),
++    ] {
++        assert!(editor.execute_linked_tool(id, None, call(&current, "command_run", bad)).is_err());
++    }
++    assert_eq!(identity(&editor).2.to_string(), current);
++}
++
++#[test]
++fn account_imports_are_byte_scoped_and_exporting_a_batch_preserves_the_editor() {
++    let mut editor = app();
++    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
++    let state = editor.account_project_state().unwrap();
++    let id = state.document;
++    let revision = state.revision.to_string();
++    let (_, png) = editor.capture_account_png(id, None, &json!({"revision":revision})).unwrap();
++    let place = |path: &str| json!({"name":"doc_place","revision":revision,"arguments":{"path":path}});
++    let request = place("/workspace/Pictures/Layer.png");
++    for name in ["/tmp/Input.png", "/workspace/Pictures/../Other.png", "/workspace/Pictures/Input.jpg"] {
++        assert!(editor.import_linked_file(id, None, place(name), png.clone()).is_err());
++    }
++    let mut large = png.clone();
++    large[16..20].copy_from_slice(&4097u32.to_be_bytes());
++    assert!(editor.import_linked_file(id, None, request.clone(), large).is_err());
++    assert_eq!(identity(&editor).2, state.revision);
++    let placed = editor.import_linked_file(id, None, request.clone(), png.clone()).unwrap();
++    assert!(editor.import_linked_file(id, None, request, png).is_err());
++    let layer = placed["result"]["layer"].as_u64().unwrap();
++    let define = |kind: &str| {
++        json!({"name":"command_run","revision":placed["revision"],
++        "arguments":{"id":"image.variables.define","params":{"defs":[{"name":"show","layer":layer,"type":kind}]}}})
++    };
++    assert!(editor.execute_linked_tool(id, None, define("pixelReplacement")).is_err());
++    let defined = editor.execute_linked_tool(id, None, define("visibility")).unwrap();
++    let read = json!({"revision":defined["revision"],"name":"doc_import_data_sets","arguments":{"path":"/workspace/Sets.csv"}});
++    let sets = editor.import_linked_file(id, None, read, b"DataSet,show\nDay,true\nNight,false\n".to_vec()).unwrap();
++    assert_eq!(sets["result"]["imported"], 2);
++    let before = identity(&editor);
++    for tool in ["doc_export_layers", "doc_export_data_sets"] {
++        let export = |format: &str| json!({"revision":sets["revision"],"name":tool,"arguments":{"dir":"/workspace/Output","format":format}});
++        assert!(editor.export_linked_files(id, None, export("psd")).is_err());
++        let (receipt, bytes) = editor.export_linked_files(id, None, export("png")).unwrap();
++        let mut rest = &bytes[..];
++        let sizes = receipt["lengths"].as_array().unwrap();
++        assert!(sizes.len() >= 2);
++        assert_eq!(receipt["result"]["files"].as_array().unwrap().len(), sizes.len());
++        for len in sizes {
++            let (part, next) = rest.split_at(len.as_u64().unwrap() as usize);
++            assert!(part.starts_with(b"\x89PNG\r\n\x1a\n"));
++            rest = next;
++        }
++        assert!(rest.is_empty());
++        assert_eq!(identity(&editor), before);
++    }
++}
++
++#[test]
++fn linked_job_cancellation_is_scoped_to_the_started_placement_and_never_cancels_a_persons_job() {
++    let mut editor = app();
++    editor.services.account_save = Some(Box::new(|_, _| Ok(())));
++    editor.session.set_cooperative_jobs(true);
++    let state = editor.account_project_state().unwrap();
++    let id = state.document;
++    let revision = state.revision.to_string();
++    let request = |name: &str, args: serde_json::Value| json!({"name":name,"revision":revision,"arguments":args});
++    let (_, png) = editor.capture_account_png(id, None, &json!({"revision":revision})).unwrap();
++    let start = request("command_run", json!({"id":"file.placeEmbedded","wait":false,"params":{"path":"/workspace/Place.png","scale":50}}));
++    let reply = editor.import_linked_file(id, None, start, png.clone()).unwrap();
++    let own = reply["result"]["job"].as_u64().unwrap();
++    let status = editor.execute_linked_tool(id, None, request("jobs_list", json!({}))).unwrap();
++    assert_eq!(status["result"]["jobs"][0]["id"], own);
++    assert_eq!(status["result"]["jobs"][0]["state"], "running");
++    let cancel = |job: u64| request("jobs_cancel", json!({"job":job}));
++    assert!(editor.execute_linked_tool(id, None, request("jobs_cancel", json!({}))).is_err());
++    assert!(editor.execute_linked_tool(id, None, cancel(own + 1)).is_err());
++    assert!(editor.execute_linked_tool(id, None, request("command_run", json!({"id":"layer.new.layer"}))).is_err());
++    let stopped = editor.execute_linked_tool(id, None, cancel(own)).unwrap();
++    assert_eq!(stopped["result"]["cancelled"], 1);
++    for _ in 0..64 {
++        if !editor.session.has_jobs() {
++            break;
++        }
++        editor.session.poll_jobs();
++    }
++    assert!(!editor.session.has_jobs());
++    assert_eq!(identity(&editor).2, state.revision);
++    let photocraft_engine::jobs::Started::Job(other) = editor.session.start_place_bytes("Human.png", png, None, json!({})).unwrap() else {
++        panic!("expected cooperative placement")
++    };
++    assert!(editor.execute_linked_tool(id, None, cancel(other.0)).is_err());
++    assert!(editor.session.job(other).is_some());
++    for _ in 0..10000 {
++        if !editor.session.has_jobs() {
++            break;
++        }
++        editor.session.poll_jobs();
++    }
++    assert!(!editor.session.has_jobs());
++    assert_ne!(identity(&editor).2, state.revision);
++}
++
++#[test]
++fn linked_close_only_reviews_a_clean_saved_project_and_never_drops_the_document() {
++    let original = app();
++    let data = photocraft_format::save_to_bytes(&original.session.active().unwrap().doc, &Default::default()).unwrap();
++    let mut editor = PhotocraftApp::new(Session::new(), Services { account_save: Some(Box::new(|_, _| Ok(()))), ..Default::default() });
++    let path = "Pictures/Safe.pcraft";
++    editor.start_account_document(Some((path, &data)), None).unwrap();
++    let id = editor.account_project_state().unwrap().document;
++    let close = |rev: u64| json!({"name":"doc_close","arguments":{"index":0},"revision":rev.to_string()});
++    let first = close(identity(&editor).2);
++    let ready = editor.execute_linked_tool(id, Some(path), first.clone()).unwrap();
++    assert_eq!(ready["result"]["readyToClose"], true);
++    editor.run("layer.new.layer", json!({"name":"Unsaved"})).unwrap();
++    assert!(editor.execute_linked_tool(id, Some(path), first).is_err());
++    assert!(editor.execute_linked_tool(id, Some(path), close(identity(&editor).2)).is_err());
++    assert!(editor.session.active().unwrap().is_dirty());
++}
+diff --git a/packaging/web/package.sh b/packaging/web/package.sh
+index 4bd82a829e0c08e0968e443e3a690fa8fce44881..a4b1e872141b05ba3af7419713b95f36bce51f5e 100755
+--- a/packaging/web/package.sh
++++ b/packaging/web/package.sh
+@@ -100,6 +100,11 @@ echo "$(basename "$WASM"): $wasm_bytes bytes ($((wasm_bytes / 1048576)) MiB), sh
+ # Sample server configs (MIME type, caching, compression); harmless where unused.
+ cp "$HERE/_headers" "$HERE/.htaccess" "$WORK/$NAME/"
+ cp "$HERE/README.md" "$WORK/$NAME/HOSTING.md"
++# The WebOS build uses the native registry from this same checkout. Plain
++# static PhotoCraft builds continue to work without a desktop executable.
++if [[ -n "${PHOTOCRAFT_WEB_MCP_CLI:-}" ]]; then
++  python3 -IB "$ROOT/webos/catalog.py" "$PHOTOCRAFT_WEB_MCP_CLI" "$WORK/$NAME"
++fi
+ copy_docs "$WORK/$NAME"
+ # Optional served fonts (README.md › Fonts): PHOTOCRAFT_WEB_FONTS_DIR=<a craft-fonts checkout, or any
+ # folder with a fonts/manifest.txt in its format> copies the manifest, every font and licence file
+diff --git a/webos/README.md b/webos/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba7405c2775a0a4fb8c0152573d499dc4a941aec
+--- /dev/null
++++ b/webos/README.md
+@@ -0,0 +1,33 @@
++# PhotoCraft tools in WebOS
++
++PhotoCraft has two native MCP modes. A headless process works on documents and exports. A connected window can also show the actual editor, choose a tool and draw a stroke. WebOS uses the native editor in WebAssembly. A linked browser window owns one live document. It shares the human's current selection, zoom, undo and redo history. Inspect it again if the user changes a layer or the document.
++
++## Build the registry
++
++Build the CLI and web app from the same checkout. In a configured PhotoCraft build environment run
++
++```sh
++cargo build --locked --release -p photocraft-cli
++export PHOTOCRAFT_WEB_MCP_CLI="$PWD/target/release/photocraft-cli"
++bash packaging/web/package.sh
++```
++
++If you use a custom Cargo target directory, use that executable's absolute path. The packaging hook collects `tools/list` in both modes with a separate temporary home and read/write roots. It never attaches to an open editor. The WebOS package contains `mcp-tools.json` beside `index.html`. Standard static builds can omit the CLI. To check registry generation on its own, run
++
++```sh
++python3 -IB webos/catalog.py "$PHOTOCRAFT_WEB_MCP_CLI" "$OUTPUT_DIR"
++```
++
++The generator takes the union by native name, rejects disagreements between modes, and applies the linked account's parameter limits. Classify new native tools here before exposing them in WebOS. This keeps account Files operations within the original editor's authority. The only browser addition, `flip_copy`, lives in the same registry. The surrounding viewer and the signed QCodex relay must use the same catalog digest.
++
++## Use a linked editor
++
++Open a saved `.pcraft` project or create a new canvas before inspecting or editing. Use the selected document at index 0. Files operations take exact paths below `/workspace/`. A save can update the selected revision. A copy or export requires an unused destination. A confirmed project save ends the editor link. Reopen before issuing edits to that saved document. A dirty window cannot be silently closed.
++
++- `doc_inspect` reads layer IDs and history. `command_list` returns the supported parameters. Only a single explicitly requested history action can undo or redo a shared edit.
++- `ui_screenshot` returns the linked editor with its controls. `render_preview` returns the flattened image. Neither captures another app or the surrounding desktop.
++- `ui_pointer` takes a complete stroke in image coordinates. Use down, optional moves and up. The editor accepts up to 128 events.
++- Place or replace a smart object with a PNG. For an asynchronous placement use `command_run` with `file.placeEmbedded` and `wait=false`. The link can cancel only its own job.
++- A batch runs ordered synchronous edits. Earlier successful edits can remain if a later step fails. Read the document before retrying anything.
++
++The account adapter uses scoped Files, revision checks and captured render results. It does not provide general filesystem access, arbitrary control calls, a second independent pointer, or separate human and agent histories.
+diff --git a/webos/account-files.mjs b/webos/account-files.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffb6a27d29ab7eb3de83ce633ae2f0970060a2f3
+--- /dev/null
++++ b/webos/account-files.mjs
+@@ -0,0 +1,124 @@
++// A file operation always has a named account input or a fresh account output.
++// No folder grants, host paths, file bytes in arguments, or automatic retries.
++const encoder = new TextEncoder();
++const requireLive = ok => { if (!ok) throw new DOMException('Check the file revision.', 'AbortError'); };
++export const pin = v => typeof v === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.[1-9][0-9]{0,18}$/.test(v);
++export const sha = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
++export const pathOK = (path,ext) => typeof path === 'string' && path.toLowerCase().endsWith(ext) &&
++  path.split('/').every(p => p && encoder.encode(p).length <= 255 && p.trim() === p && !p.startsWith('.')) &&
++  !/[\\:\p{Cc}\p{Cs}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(path) && encoder.encode(path).length <= 2048;
++
++export function photoPath(path,ext) {
++  if (typeof path !== 'string' || !path.startsWith('/workspace/')) return null;
++  const file = path.slice(11);
++  return pathOK(file,ext) ? file : null;
++}
++
++export async function digest(bytes) {
++  requireLive((bytes instanceof ArrayBuffer || bytes instanceof Uint8Array) &&
++    bytes.byteLength > 0 && bytes.byteLength <= 128*1024*1024);
++  const hash = await crypto.subtle.digest('SHA-256',bytes);
++  return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
++}
++
++export async function verify(files,target,signal) {
++  if (target.path === null) return;
++  const current = await files.version(target.path,{signal});
++  requireLive(current.sha256 === target.sha256 && current.acceptedRevision === target.acceptedRevision);
++}
++
++// Before authorization, retrieve exactly one bounded version. The native gate
++// compares all its bytes with the structured clone before admitting the edit.
++export async function readInput(files,name,args,pngSize,signal,current) {
++  const csv = name === 'doc_import_data_sets';
++  const path = photoPath(args.path,csv ? '.csv' : '.png');
++  if (!path) return;
++  const {sha256,acceptedRevision,bytes} = await files.version(path,{signal});
++  current();
++  if (!sha(sha256) || !pin(acceptedRevision) || !Number.isSafeInteger(bytes) || bytes < 1 ||
++      bytes > (csv ? 256*1024 : 16*1024*1024)) return;
++  const row = await files.read(path,{signal});
++  current();
++  requireLive(row.sha256 === sha256 && row.acceptedRevision === acceptedRevision &&
++    row.data instanceof Uint8Array && row.data.length === bytes);
++  const data = row.data.slice();
++  requireLive(await digest(data) === sha256);
++  if (!csv && !await pngSize(data,digest)) return;
++  current();
++  await verify(files,{path,sha256,acceptedRevision},signal);
++  current();
++  return data.buffer;
++}
++
++const canonical = path => path.normalize('NFC').toLowerCase();
++const failure = (message,files=[],path) => ({error:true,report:{message,files,count:files.length,...(path && {check:path})}});
++const taken = () => failure('No files were written. Choose unused names in an existing account folder.');
++const uncertain = 'Check Files before continuing. Only the listed files were verified. Do not retry automatically.';
++
++// Treat a sequence as several create-only writes. A concurrent writer may win
++// a later name. Never erase or replace an accepted file in an attempt to undo
++// that race. Report only the verified prefix, plus the path to check.
++export async function writeOutputs({files,signal,current,notifyFolder,source,dir,bytes,report,lengths,begin}) {
++  const folder = dir ? photoPath(dir,'') : null;
++  const names = report.files;
++  requireLive((folder || dir === '') && Array.isArray(names) && Array.isArray(lengths) &&
++    names.length === lengths.length && names.length === report.count && names.length > 0 && names.length <= 16 &&
++    bytes instanceof ArrayBuffer && bytes.byteLength > 0 && bytes.byteLength <= 64*1024*1024);
++  const planned = [], unique = new Set();
++  let offset = 0, pixels = 0;
++  for (const [i,name] of names.entries()) {
++    const size = lengths[i];
++    requireLive(pathOK(name,'.png') && !name.includes('/') && !unique.has(canonical(name)) &&
++      Number.isSafeInteger(size) && size >= 45 && size <= 20*1024*1024 && offset+size <= bytes.byteLength);
++    const path = folder ? folder+'/'+name : name;
++    requireLive(pathOK(path,'.png'));
++    const data = new Uint8Array(bytes,offset,size), view = new DataView(bytes,offset,size);
++    requireLive(view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0xd0a1a0a &&
++      view.getUint32(8) === 13 && view.getUint32(12) === 0x49484452);
++    const width = view.getUint32(16), height = view.getUint32(20);
++    pixels += width*height;
++    requireLive(width && height && width <= 4096 && height <= 4096 && pixels <= 16777216);
++    unique.add(canonical(name));
++    planned.push({path,data,expected:await digest(data)});
++    offset += size;
++    current();
++  }
++  requireLive(offset === bytes.byteLength);
++  const listing = await files.list(folder || '',{signal});
++  current();
++  if (!Array.isArray(listing?.entries) || listing.complete === false ||
++      listing.entries.some(row=>typeof row.name !== 'string' || unique.has(canonical(row.name)))) return taken();
++  for (const {path} of planned) {
++    try { await files.version(path,{signal}); current(); return taken(); }
++    catch (error) { if (error.status !== 404) throw error; }
++    current();
++  }
++  const confirmed = [];
++  for (const {path,data,expected} of planned) {
++    current();
++    const full = '/workspace/'+path;
++    try {
++      await verify(files,source,signal);
++      current();
++      begin();
++      const receipt = await files.write(path,new Blob([data],{type:'image/png'}),null,{signal});
++      current();
++      requireLive(receipt?.sha256 === expected && pin(receipt.acceptedRevision) && receipt.acceptedRevision.endsWith('.1') &&
++        !receipt.error && receipt.committed !== false && receipt.outcome !== 'unknown' &&
++        (receipt.path === undefined || receipt.path === path) && (receipt.bytes === undefined || receipt.bytes === data.byteLength));
++      const stored = await files.read(path,{signal});
++      current();
++      requireLive(stored.acceptedRevision === receipt.acceptedRevision && stored.sha256 === expected &&
++        stored.data instanceof Uint8Array && stored.data.length === data.byteLength && await digest(stored.data) === expected);
++      current();
++      await verify(files,{path,sha256:expected,acceptedRevision:receipt.acceptedRevision},signal);
++      current();
++      confirmed.push(full);
++      notifyFolder(path);
++    } catch {
++      current();
++      return failure(uncertain,confirmed,full);
++    }
++  }
++  return {report:{...report,files:confirmed}};
++}
+diff --git a/webos/catalog.py b/webos/catalog.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4927b785464c7c449c88dab048d4c8be3cd62612
+--- /dev/null
++++ b/webos/catalog.py
+@@ -0,0 +1,216 @@
++#!/usr/bin/env python3
++"""Build the account editor catalog from a real PhotoCraft stdio tools/list.
++
++Run on the build host. No client, login, network access or open GUI is needed.
++All file access requested of the CLI is confined to one disposable directory.
++"""
++from __future__ import annotations
++import argparse
++from copy import deepcopy
++import json
++import os
++from pathlib import Path
++import re
++import subprocess
++from tempfile import TemporaryDirectory
++
++
++def inventory(cli, *, headless):
++    with TemporaryDirectory(prefix="photo-mcp-") as tmp:
++        call = [str(Path(cli).resolve(strict=True)), "mcp", *(["--headless"] if headless else []),
++                "--automation-read-root", tmp, "--automation-write-root", tmp]
++        request = [
++            {"id": 1, "method": "initialize",
++             "params": {"protocolVersion": "2025-11-25", "capabilities": {},
++                        "clientInfo": {"name": "photocraft-catalog", "version": "1"}}},
++            {"method": "notifications/initialized"},
++            {"id": 2, "method": "tools/list", "params": {}},
++        ]
++        # Keep stdin alive until tools/list completes. The native server may
++        # cancel work outstanding at EOF.
++        import selectors
++        env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "TMPDIR": tmp,
++               "XDG_CONFIG_HOME": tmp, "XDG_DATA_HOME": tmp, "XDG_CACHE_HOME": tmp,
++               "LANG": "C.UTF-8", "RAYON_NUM_THREADS": "2", "CRAFT_FLAGS": "AI-MCP",
++               "CRAFT_MCP_DIR": tmp, "PHOTOCRAFT_CONFIG_DIR": tmp}
++        with subprocess.Popen(call, cwd=tmp, env=env, stdin=subprocess.PIPE,
++                              stdout=subprocess.PIPE, bufsize=0) as server:
++            try:
++                with selectors.DefaultSelector() as wait:
++                    wait.register(server.stdout, selectors.EVENT_READ)
++                    for message in request:
++                        server.stdin.write((json.dumps(dict(jsonrpc="2.0", **message)) + "\n").encode())
++                        if "id" not in message:
++                            continue
++                        while True:
++                            if not wait.select(40):
++                                raise TimeoutError(message["method"])
++                            reply = json.loads(server.stdout.readline(2**21))
++                            if reply.get("id") == message["id"]:
++                                break
++                        if "result" not in reply:
++                            raise ValueError(f"PhotoCraft refused {message['method']}")
++                if reply["result"].get("nextCursor"):
++                    raise ValueError("Incomplete PhotoCraft registry")
++                return reply["result"]["tools"]
++            finally:
++                server.stdin.close()
++                try:
++                    server.wait(5)
++                except subprocess.TimeoutExpired:
++                    server.terminate()
++
++
++def object_schema(properties, required=()):
++    return dict(type="object", properties=properties, required=list(required), additionalProperties=False)
++
++
++def narrow(tool, subset=None, description=None):
++    item = deepcopy(tool)
++    if description:
++        item["description"] = description
++    if subset is not None:
++        schema = item["inputSchema"]
++        old = schema.get("properties", {})
++        if set(subset)-old.keys() or set(schema.get("required", []))-set(subset):
++            raise ValueError(f"Changed native contract for {item['name']}")
++        # Desktop property docs can promise ambient roots, unbounded
++        # cancellation or wider limits. Reuse them only for unchanged fields.
++        projected = deepcopy(subset)
++        for key, bounds in projected.items():
++            prop = old[key]
++            if not isinstance(prop, dict):
++                raise ValueError(f"Invalid field {item['name']}.{key}")
++            original = prop.get("type")
++            if original and bounds["type"] not in ([original] if isinstance(original,str) else original):
++                raise ValueError(f"Changed type for {item['name']}.{key}")
++            if (item["name"] == "command_list" or key in {"visible_only","stop_on_error","prefix","fit","center","delimiter"}) and prop.get("description"):
++                bounds.setdefault("description", prop["description"])
++        item["inputSchema"] = object_schema(projected, schema.get("required", []))
++    return item
++
++
++# Only the browser copy command adds an operation outside the CLI. It belongs
++# to this registry so there is no parallel hand-maintained QCodex action list.
++COPY = dict(name="flip_copy", description="Mirror one RGB or RGBA PNG horizontally as a new PNG in its folder. "
++            "Use the original full /workspace/ path and a separate filename. No overwrite, automatic retry or existing link.",
++            inputSchema=object_schema({"file": dict(type="string", minLength=1, maxLength=2059),
++                                       "output": dict(type="string", minLength=5, maxLength=255)}, ["file", "output"]),
++            annotations=dict(title="Flip copy", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
++
++def project(native):
++    if not isinstance(native, list) or not native:
++        raise ValueError("Missing native PhotoCraft tools")
++    tools = {}
++    for item in native:
++        key = item["name"]
++        if key in tools or not re.fullmatch("[a-z][a-z0-9_]*", key) or item["inputSchema"].get("type") != "object":
++            raise ValueError("Invalid or duplicate native tool")
++        tools[key] = item
++    linked = []
++    def use(name, fields=None, description=None, required=None):
++        item = narrow(tools.pop(name), fields, description)
++        if required is not None:
++            item["inputSchema"]["required"] = list(required)
++        linked.append(item)
++        return item
++
++    text = dict(type="string", minLength=1, maxLength=256)
++    path = dict(type="string", minLength=1, maxLength=2059, description="Full path in signed-in Files, starting with /workspace/.")
++    dimension = dict(type="integer", minimum=1, maximum=4096, description="1 to 4096 pixels. The canvas can have up to 4194304 pixels.")
++    side = dict(type="integer", minimum=1, maximum=1024, description="Longest side in pixels, from 1 to 1024. Defaults to 768.")
++    index = dict(type="integer", minimum=0, maximum=0, description="The linked document has index 0.")
++    boolean = dict(type="boolean")
++    use("session_list", {}, "Inspect the one linked PhotoCraft canvas and its current revision.")
++    use("agent_folders", {}, "Show the virtual workspace used by the linked PhotoCraft window.")
++    use("doc_inspect", {"index": index}, "Read current layers, selection and history. Inspect again after the user edits the image.")
++    use("ui_inspect", {}, "Inspect the active PhotoCraft tool, history state and linked document.")
++    use("doc_open", {"path": path}, "Open an exact /workspace/ path to a saved .pcraft project. Inspect it before editing.")
++    use("doc_new", {"width": dimension, "height": dimension, "name": text,
++        "background": dict(type="string", enum=["white", "transparent", "black"])},
++        "Create one RGB canvas. Defaults to 1920 by 1080. Maximum 4 megapixels. Do not replace an existing link.")
++    use("doc_save", {"path": path}, "Save an editable .pcraft project. Supply a fresh /workspace/ path for Save As. "
++        "Omit the path to save the linked project. A confirmed save ends the link.")
++    use("doc_export", {"path": path}, "Export the current composite to a fresh /workspace/ PNG path without changing its project.", ["path"])
++    png = dict(path=path, index=index)
++    use("doc_place", {**png, "center": dict(type="array", minItems=2, maxItems=2,
++        items=dict(type="number", minimum=-4096, maximum=4096)),
++        "fit": boolean, "scale": dict(type="number", minimum=1, maximum=1600, description="Scale as a percentage. 100 means full size.")},
++        "Embed an exact /workspace/ PNG as a smart object. RGB or RGBA, up to 16 MiB and 4194304 pixels. Use fit or scale, never both.")
++    use("doc_replace_smart_object", {**png, "layer": dict(type="integer", minimum=1, maximum=9007199254740991,description="Numeric smart object layer id from doc_inspect.")},
++        "Replace a smart object by numeric layer id from doc_inspect with an exact /workspace/ PNG. Same limits as doc_place.",
++        ["path","layer"])
++    use("doc_import_data_sets", {"path": path, "index": index, "delimiter": dict(type="string",enum=[",",";","\t"])},
++        "Replace data sets from one /workspace/ UTF-8 CSV. Use a header with defined visibility or text variables, 1 to 16 rows and up to 256 KiB.")
++    batch = {"dir": path, "index": index, "format": dict(type="string",enum=["png"])}
++    bounds = " In one existing /workspace/ folder. Fresh PNGs only, up to 16 files, 16 megapixels total and 64 MiB. Check Files before any retry."
++    use("doc_export_layers", {**batch, "visible_only": boolean, "prefix": text},
++        "Export layers separately. Visible layers by default."+bounds)
++    use("doc_export_data_sets", batch, "Render each data set as a separate file."+bounds)
++    use("doc_select", {"index": index}, "Activate the only document in this linked editor, index 0. Cannot switch windows.")
++    use("doc_close", {"index": index}, "Close only the linked clean, saved PhotoCraft project when asked. Never discards unsaved changes.")
++    use("jobs_list", {}, "Check the last background placement started by this editor link.")
++    use("jobs_cancel", {"job": dict(type="integer",minimum=1,maximum=9007199254740991,description="Required job id from this link only.")},
++        "Cancel the background placement started by this link. Provide the job id from command_run. Never cancels other work.",["job"])
++    use("ui_set", {"fields": object_schema({
++        "tool": dict(type="string", enum=["brush", "pencil", "eraser", "move"]),
++        "brushSize": dict(type="number", minimum=0.5, maximum=256),
++        "zoom": dict(type="number", minimum=0.05, maximum=32),
++        "fit": dict(type="boolean", enum=[True])})},
++        "Choose a tool, set brush size in pixels or set the shared view. Set zoom (1 is 100 percent) or fit, never both.")
++    event = object_schema({
++        "kind": dict(type="string", enum=["down", "move", "up"]),
++        "x": dict(type="number", minimum=0, maximum=4096), "y": dict(type="number", minimum=0, maximum=4096),
++        "pressure": dict(type="number", minimum=0, maximum=1)}, ["kind","x","y"])
++    use("ui_pointer", {"events": dict(type="array", minItems=2, maxItems=128, items=event, description="2 to 128 events in image coordinates."),
++        "button": dict(type="string", enum=["left"])},
++        "Draw one complete stroke with the current brush, pencil or eraser. Use down, optional moves and up in image coordinates.")
++    control = use("control_call", {
++        "method": dict(type="string", enum=["jobs.list", "ui.inspect", "engine.commands"]),
++        "params": object_schema({})}, "Only read the current jobs, UI or available engine commands. No other control methods or arguments.")
++    control["annotations"].update(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
++    use("ui_screenshot", {"max_side": side},
++        "Capture this PhotoCraft editor window as PNG, including panels and tools. Never captures the surrounding desktop.")
++    use("render_preview", {"index": index, "max_side": side},
++        "Render the linked composite as a PNG. The original and its history are unchanged.")
++    use("command_list", {"id": text, "compact": boolean, "filter": text, "enabled_only": boolean},
++        "Discover commands enabled in this canvas. Request an exact id for parameters. Only accountParameters are accepted.")
++    run = use("command_run", {"id": text, "params": dict(type="object", additionalProperties=True, description="Only accountParameters listed for this command."),
++                   "wait": dict(type="boolean", description="Only file.placeEmbedded supports wait=false and returns a cancellable job id.")},
++        "Run one command returned by command_list. Use only accountParameters. file.placeEmbedded takes doc_place parameters. "
++        "Shared undo and redo require an explicit request.")
++    step = deepcopy(run["inputSchema"])
++    step["properties"]["wait"] = dict(type="boolean",enum=[True])
++    use("command_batch", {"steps": dict(type="array", minItems=1, maxItems=16, items=step),
++                        "stop_on_error": boolean},
++        "Run 1 to 16 synchronous edits in order. No placement, files, undo or redo. Stops on the first error by default. Earlier edits remain in shared history.")
++    use("ui_menu_invoke", {"id": text}, "Run an available menu item for canvas flips, right-angle rotation, selection or shared undo and redo.")
++    unknown = tools.keys()
++    if unknown:
++        raise ValueError("Classify new native capabilities before release: "+", ".join(sorted(unknown)))
++    return sorted([*linked, deepcopy(COPY)], key=lambda item: item["name"])
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("cli", type=Path)
++    parser.add_argument("component", type=Path)
++    parser.add_argument("--native", type=Path)
++    args = parser.parse_args()
++    # Headless omits UI methods, and the app bridge hides headless-only
++    # imports. Ask the CLI for both views without opening a connection.
++    raw = {key: inventory(args.cli, headless=(key == "headless")) for key in ("headless", "window")}
++    if args.native:
++        args.native.write_text(json.dumps(raw, sort_keys=True, indent=2)+"\n")
++    union = {}
++    for group in raw.values():
++        for item in group:
++            if union.setdefault(item["name"], item) != item:
++                raise ValueError("Definition differs between native modes: " + item["name"])
++    result = project(list(union.values()))
++    args.component.mkdir(parents=True, exist_ok=True)
++    (args.component / "mcp-tools.json").write_text(json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")), encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/webos/chat-editor.mjs b/webos/chat-editor.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6eaefff1914122c3122c76576ac2f5e60eb04498
+--- /dev/null
++++ b/webos/chat-editor.mjs
+@@ -0,0 +1,293 @@
++// Signed-in WebOS glue for one native PhotoCraft account canvas. The host
++// owns the window, Files and the one-use writer grants. No ambient active tab.
++import {digest,pathOK,photoPath,pin,readInput,sha,verify,writeOutputs} from './account-files.mjs';
++export {photoPath} from './account-files.mjs';
++
++const fail = () => { throw new DOMException('Check the current PhotoCraft canvas.', 'AbortError'); };
++const requireLive = ok => { if (!ok) fail(); };
++const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
++const decimal = v => typeof v === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(v);
++const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);
++const changed = revision => ({status:'document-changed',applied:false,revision});
++const text = (value,isError=false) => ({content:[{type:'text',text:JSON.stringify(value)}],isError});
++const unknown = () => Object.assign(Error('Check the canvas and Files. Do not repeat the action.'),{outcome:'unknown'});
++const encoder = new TextEncoder();
++async function preview(bytes,width,height,maxSide,screen) {
++  requireLive(Number.isInteger(maxSide) && maxSide >= 1 && maxSide <= 1024);
++  let image = screen ? null : new Blob([bytes],{type:'image/png'});
++  if (screen || Math.max(width,height) > maxSide) {
++    const bitmap = await createImageBitmap(screen ? new ImageData(new Uint8ClampedArray(bytes),width,height) : image);
++    try {
++      requireLive(bitmap.width === width && bitmap.height === height);
++      const ratio = Math.min(1,maxSide / Math.max(width,height));
++      const canvas = document.createElement('canvas');
++      canvas.width = Math.max(1,Math.round(width*ratio));
++      canvas.height = Math.max(1,Math.round(height*ratio));
++      const ctx = canvas.getContext('2d');
++      ctx.imageSmoothingQuality = 'high';
++      ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
++      image = await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
++    } finally { bitmap.close(); }
++  }
++  if (!image || image.size > 3*1024*1024-1024) return text('Request a smaller preview.',true);
++  const data = await new Promise((resolve,reject)=>{
++    const reader = new FileReader();
++    reader.onload = () => resolve(reader.result.split(',')[1]);
++    reader.onerror = reject;
++    reader.readAsDataURL(image);
++  });
++  return {isError:false,content:[{type:'image',mimeType:'image/png',data}]};
++}
++
++// A human edit expires the reviewed revision. A read may refresh *only* this
++// same canvas. Never follow a Save As, another document or another frame.
++export function createPhotoEditor({state,native,frame,files,save,notifyFolder,authorize,pngSize}) {
++  let writer, busy = false;
++  async function openWriter(lifetime,attached,check) {
++    requireLive(!busy && (!writer || writer.aborted));
++    let target = state(), retired = false, ownJob;
++    const win = frame.contentWindow, doc = frame.contentDocument;
++    const live = () => requireLive(!retired && !lifetime.aborted && attached() &&
++      frame.contentWindow === win && frame.contentDocument === doc);
++    busy = true;
++    try {
++      live();
++      await verify(files,target,lifetime);
++      check();
++      live();
++      requireLive(equal(state(),target));
++      writer = lifetime;
++    } finally { busy = false; }
++
++    async function write(id,input,candidate,guard,operation) {
++      requireLive(!busy && id === 'photocraft-mcp' && writer === lifetime);
++      live();
++      const signal = AbortSignal.any([lifetime,operation]);
++      const action = structuredClone(input);
++      requireLive(object(action) && Object.keys(action).length === 2 && object(action.arguments) &&
++        typeof action.name === 'string' && equal(input,action));
++      const {name,arguments:args} = action;
++      const {documentId,path,generation} = target;
++      authorize(candidate,id,documentId,target.resourceId);
++      busy = true;
++      let admitted = false, capture, started = false;
++      try {
++        const basis = state();
++        const {revision,humanGeneration} = basis;
++        const current = () => {
++          signal.throwIfAborted();
++          guard();
++          live();
++          requireLive(equal(basis,state()) && equal(action,input));
++        };
++        current();
++        const placement = name === 'command_run' && args.id === 'file.placeEmbedded';
++        const listing = name === 'jobs_list' || name === 'control_call' && args.method === 'jobs.list';
++        const cancelling = name === 'jobs_cancel';
++        const sameJob = ownJob && (listing || cancelling) && equal({...target,revision},basis);
++        if (!equal(target,basis) && !sameJob) {
++          // An ordinary save can rotate the digest of the same file. Only an
++          // explicit inspection can follow its next verified storage version.
++          const next = {...target,revision,humanGeneration};
++          if (target.path && basis.acceptedRevision !== target.acceptedRevision) {
++            const [oldId,oldN] = target.acceptedRevision.split('.');
++            const [id,n] = basis.acceptedRevision?.split('.') || [];
++            if (oldId !== id || !n || BigInt(n) <= BigInt(oldN)) return changed(revision);
++            next.acceptedRevision = basis.acceptedRevision;
++            next.sha256 = basis.sha256;
++          }
++          if (name !== 'doc_inspect' || !equal(next,basis) || BigInt(revision) < BigInt(target.revision) ||
++              humanGeneration < target.humanGeneration) return changed(revision);
++        }
++        if (cancelling && (!ownJob || args.job !== ownJob))
++          return text('Only the job started by this link can be cancelled.',true);
++        if (name === 'doc_close' && !path) return text('Save this draft before closing.',true);
++        const importing = placement || ['doc_place','doc_replace_smart_object','doc_import_data_sets'].includes(name);
++        const batch = name === 'doc_export_layers' || name === 'doc_export_data_sets';
++        if (batch && !photoPath(args.dir,'')) return text('Use an existing /workspace/ folder.',true);
++        const screen = name === 'ui_screenshot';
++        const saving = name === 'doc_save', exporting = name === 'doc_export', rendering = screen || name === 'render_preview';
++        const destination = Object.hasOwn(args,'path') ? photoPath(args.path,exporting ? '.png' : '.pcraft') : saving && path;
++        if ((saving || exporting) && (!destination || Object.keys(args).some(key=>key !== 'path')))
++          return text('Use an exact /workspace/ path. Save as .pcraft or export to a fresh .png.',true);
++        if (name === 'agent_folders' && !Object.keys(args).length)
++          return text({read_folder:'/workspace/',write_folder:'/workspace/',access:'Signed-in account Files only'});
++        if (rendering && (Object.keys(args).some(k=>!['index','max_side'].includes(k)) ||
++            Object.hasOwn(args,'index') && (screen || args.index !== 0))) return text('Use the linked document at index 0.',true);
++        let source;
++        if (importing) {
++          try { source = await readInput(files,name,placement ? args.params : args,pngSize,signal,current); }
++          catch { current(); return text('The account input changed or could not be verified. Check Files.',true); }
++          if (!source) return text('Use a bounded UTF-8 CSV or a simple 8-bit RGB or RGBA PNG.',true);
++        }
++        await verify(files,basis,signal);
++        current();
++        const command = importing ? 'mcp.import' : batch ? 'mcp.export' : saving ? 'mcp.save' : screen ? 'mcp.screen' : exporting || rendering ? 'document.export_png' : 'mcp.call';
++        const body = {revision,...(saving ? {destination} : command === 'mcp.call' || batch || importing ? action : {})};
++        const encoded = JSON.stringify(body);
++        if (encoder.encode(encoded).length > 16384) return text('Split this call into smaller commands.',true);
++        const packet = await native.photoTool({documentId,path,command,args:encoded,source},()=>{
++          requireLive(!admitted);
++          current();
++          admitted = true;
++        });
++        if (saving && packet?.outcome === 'captured') capture = packet;
++        requireLive(admitted && packet?.generation === generation && packet.documentId === documentId);
++        if (packet.message) {
++          current();
++          return {...text(String(packet.message).slice(0,512),true),revision};
++        }
++        if (saving) {
++          requireLive(capture && capture.reviewedRevision === revision && capture.revision === revision &&
++            capture.path === destination && decimal(capture.ticket));
++          const expected = await digest(capture.bytes);
++          // Native has a pending ticket now. Check identity, human generation,
++          // storage and the grant again immediately before starting the write.
++          current();
++          started = true;
++          const outcome = await save(capture);
++          const binding = outcome?.binding;
++          if (outcome?.error || binding?.path !== destination || binding.sha256 !== expected ||
++              !pin(binding.acceptedRevision)) throw unknown();
++          const adopted = {...basis,path:destination,resourceId:destination,sha256:expected,
++            acceptedRevision:binding.acceptedRevision};
++          const exact = () => {
++            signal.throwIfAborted();
++            native.assertLive();
++            requireLive(frame.contentWindow === win && frame.contentDocument === doc && equal(state(),adopted));
++          };
++          exact();
++          await verify(files,binding,signal);
++          exact();
++          retired = true;
++          return {...text({path:'/workspace/'+destination}),status:'saved',savedPath:destination,revision};
++        }
++        const result = JSON.parse(packet.result);
++        const output = (dir,report,lengths) => writeOutputs({files,signal,current,dir,report,lengths,bytes:packet.bytes,
++          source:basis,notifyFolder,begin:()=>{ started = true; }});
++        if (batch) {
++          current();
++          requireLive(result.revision === revision);
++          const receipt = await output(args.dir,result.result,result.lengths);
++          current();
++          return {...text(receipt.report,!!receipt.error),revision};
++        }
++        if (exporting || rendering) {
++          current();
++          const {width,height} = result;
++          const {bytes} = packet;
++          requireLive(result.revision === revision && bytes instanceof ArrayBuffer &&
++            [width,height].every(v=>Number.isInteger(v) && v>0 && v<=(screen?8192:4096)));
++          if (screen) requireLive(result.format === 'rgba8' && width*height <= 16777216 && bytes.byteLength === width*height*4);
++          else requireLive(width*height <= 4194304 && bytes.byteLength <= 20*1024*1024 &&
++            new DataView(bytes).getUint32(0) === 0x89504e47);
++          if (rendering) {
++            const receipt = await preview(bytes,width,height,args.max_side ?? 768,screen);
++            current();
++            return {...receipt,revision};
++          }
++          const parts = destination.split('/'), name = parts.pop();
++          const receipt = await output(parts.length ? '/workspace/'+parts.join('/') : '',{files:[name],count:1},[bytes.byteLength]);
++          current();
++          if (receipt.error) return {...text(receipt.report,true),revision};
++          return {...text({path:args.path,bytes:bytes.byteLength,width,height}),revision};
++        }
++        guard();
++        live();
++        signal.throwIfAborted();
++        const after = state();
++        requireLive(decimal(result.revision) && packet.projectState?.documentId === documentId &&
++          result.revision === packet.projectState.revision && BigInt(result.revision) >= BigInt(revision) &&
++          equal(after,{...basis,revision:result.revision}) && Object.hasOwn(result,'result'));
++        if (placement && args.wait === false && Object.hasOwn(result.result,'job')) {
++          const id = result.result.job;
++          requireLive(Number.isSafeInteger(id) && id > 0);
++          ownJob = id;
++        }
++        if (listing) {
++          requireLive(Array.isArray(result.result.jobs));
++          return {...text({jobs:result.result.jobs.filter(job=>job.id === ownJob)}),revision};
++        }
++        if (name === 'doc_close') {
++          requireLive(result.result.readyToClose === true && revision === result.revision && path);
++          return {...text({readyToClose:true}),revision};
++        }
++        if (!cancelling) target = after;
++        return {...text(result.result),revision:result.revision};
++      } catch (error) {
++        if (capture && !started) {
++          try { await native.acknowledge(capture,{outcome:'failed',message:'PhotoCraft save cancelled.'}); }
++          catch { retired = true; throw unknown(); }
++        }
++        if (started || admitted && !capture) { retired = true; throw unknown(); }
++        signal.throwIfAborted();
++        return changed(target.revision);
++      } finally { busy = false; }
++    }
++    return {write};
++  }
++  return {openWriter};
++}
++
++export function connectPhotoCraft({host,context,storage,native,frame,element,accountSession,signal,valid,
++  save,identity,bindCraftChat,notifyFolder,pngSize}) {
++  const invocations = new WeakMap(), listeners = new Set(), events = new AbortController();
++  let humanGeneration = 0;
++  function state() {
++    native.assertLive();
++    const {binding,identity:document,pending} = storage.inspect();
++    const project = accountSession.currentProject(), scope = identity();
++    requireLive(!signal.aborted && valid() && context.valid() && !context.files.temporary &&
++      context.owner === host.w.ownerSub && scope.ownerId === context.owner &&
++      [scope.ownerId,scope.workspaceId,scope.instanceId,scope.sessionId,document?.generation].every(v=>typeof v === 'string' && v) &&
++      project?.available && project.capturable && !project.unfinishedEdit && !pending &&
++      document.generation === project.generation && document.documentId === project.documentId &&
++      decimal(project.documentId) && decimal(project.revision));
++    const path = binding?.path ?? null;
++    if (path) {
++      const launch = host.w.launchContext;
++      requireLive(pathOK(path,'.pcraft') && sha(binding.sha256) && pin(binding.acceptedRevision) &&
++        launch?.storage === 'account' && launch.owner === context.owner && launch.path === path &&
++        launch.sha256 === binding.sha256 && launch.acceptedRevision === binding.acceptedRevision);
++    }
++    return {...scope,...document,path,humanGeneration,revision:project.revision,
++      sha256:binding?.sha256,acceptedRevision:binding?.acceptedRevision,resourceId:path || 'draft:'+document.documentId};
++  }
++  function authorize(candidate,command,documentId,resourceId) {
++    const grant = invocations.get(candidate);
++    invocations.delete(candidate);
++    requireLive(grant && grant.request.command === command && grant.request.documentId === documentId &&
++      grant.request.resourceId === resourceId);
++    grant.check();
++  }
++  const editor = {
++    ...createPhotoEditor({frame,state,authorize,files:context.files,native,save,notifyFolder,pngSize}),
++    capture() {
++      const current = state();
++      requireLive(!accountSession.currentProject().operationPending);
++      return {...current,stamp:JSON.stringify(current)};
++    },
++    generation:()=>humanGeneration,commands:[],review:fail,execute:fail
++  };
++  const fileBinding = {
++    snapshot() {
++      const {identity,binding} = storage.inspect();
++      return {loaded:!!identity,documentId:identity?.documentId,path:binding?.path ?? null,
++        revision:binding?.sha256 ?? null,acceptedRevision:binding?.acceptedRevision};
++    },
++    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }
++  };
++  const input = new EventTarget();
++  const disconnect = bindCraftChat({editor,host,context,valid,invocations,input,view:{fileBinding,lifecycle:accountSession}});
++  function takeover(event) {
++    if (!event.isTrusted) return;
++    humanGeneration++;
++    input.dispatchEvent(new Event('change'));
++  }
++  for (const target of [frame.contentWindow,element])
++    for (const type of ['pointerdown','keydown','beforeinput','compositionstart','paste','cut','drop','wheel'])
++      target.addEventListener(type,takeover,{capture:true,passive:true,signal:events.signal});
++  const dispose = () => { events.abort(); disconnect(); };
++  signal.addEventListener('abort',dispose,{once:true});
++  return {dispose,bindingChanged() { for (const fn of listeners) fn(); }};
++}
+diff --git a/webos/tests/account-files.test.mjs b/webos/tests/account-files.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..633c4540dd2c304b44bae11f1cd1f3ad702f15be
+--- /dev/null
++++ b/webos/tests/account-files.test.mjs
+@@ -0,0 +1,113 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {randomUUID} from 'node:crypto';
++import {digest,photoPath,readInput,writeOutputs} from '../account-files.mjs';
++
++// Synthetic one-pixel fixture. No ambient filesystem or account credentials.
++const png = Uint8Array.from(Buffer.from(
++  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+JxX9WQAAAABJRU5ErkJggg==','base64'));
++function account() {
++  const attempts = [], rows = new Map(), notifications = [], controller = new AbortController();
++  const files = {
++    async version(path) {
++      const row = rows.get(path);
++      if (!row) throw Object.assign(Error('Missing'),{status:404});
++      const {sha256,acceptedRevision,data} = row;
++      return {sha256,acceptedRevision,bytes:data.length};
++    },
++    async read(path) {return {...await this.version(path),data:rows.get(path).data.slice()};},
++    async list() {return {entries:[...rows.keys()].map(p=>({name:p.split('/').at(-1)}))};},
++    async write(path,blob,base,{signal}) {
++      signal.throwIfAborted();
++      attempts.push(path);
++      assert.equal(base,null);
++      if (rows.has(path)) throw Object.assign(Error('Busy'),{status:409});
++      const data = new Uint8Array(await blob.arrayBuffer());
++      rows.set(path,{data,sha256:await digest(data),acceptedRevision:randomUUID()+'.1'});
++      return this.version(path);
++    }
++  };
++  const signal = controller.signal;
++  const current = () => signal.throwIfAborted();
++  const save = (names=['One.png','Two.png'],extra={}) => writeOutputs({
++    files,signal,current,notifyFolder:path=>notifications.push(path),source:{path:null},
++    dir:'/workspace/Art',report:{files:names,count:names.length},
++    bytes:new Uint8Array([...png,...png]).buffer,lengths:[png.length,png.length],begin:current,...extra});
++  return {attempts,rows,files,save,signal,current,controller,notifications};
++}
++
++test('an existing name stops the entire export before creating the first output',async()=>{
++  const h = account();
++  h.rows.set('Art/Two.png',{});
++  assert.equal((await h.save()).error,true);
++  assert.deepEqual(h.attempts,[]);
++  assert.deepEqual(h.notifications,[]);
++});
++
++test('racing a second writer reports just the verified prefix and never deletes or overwrites either file',async()=>{
++  const h = account();
++  const other = {data:Uint8Array.of(4),acceptedRevision:randomUUID()+'.1'};
++  const write = h.files.write.bind(h.files);
++  h.files.write = async(...args) => {
++    const first = await write(...args);
++    h.rows.set('Art/Two.png',other);
++    return first;
++  };
++  const receipt = await h.save();
++  assert.equal(receipt.error,true);
++  assert.deepEqual(receipt.report.files,['/workspace/Art/One.png']);
++  assert.equal(receipt.report.check,'/workspace/Art/Two.png');
++  assert.deepEqual(h.rows.get('Art/One.png').data,png);
++  assert.equal(h.rows.get('Art/Two.png'),other);
++  assert.deepEqual(h.notifications,['Art/One.png']);
++  assert.deepEqual(h.attempts,['Art/One.png','Art/Two.png']);
++});
++
++test('a changed readback, generation or cancellation cannot produce a successful receipt',async()=>{
++  for (const kind of ['generation','bytes','stop']) {
++    const h = account();
++    const read = h.files.read.bind(h.files);
++    h.files.read = async path => {
++      const r = await read(path);
++      if (kind === 'generation') r.acceptedRevision=randomUUID()+'.1';
++      if (kind === 'bytes') r.data[0]^=1;
++      if (kind === 'stop') h.controller.abort();
++      return r;
++    };
++    if (kind === 'stop') await assert.rejects(h.save(),{name:'AbortError'});
++    else {
++      const receipt = await h.save();
++      assert.equal(receipt.error,true);
++      assert.equal(receipt.report.count,0);
++      assert.equal(receipt.report.check,'/workspace/Art/One.png');
++    }
++    assert.deepEqual(h.attempts,['Art/One.png']);
++  }
++});
++
++test('malformed names and split points stop the whole sequence before any write',async()=>{
++  const h = account();
++  for (const names of [['One.png','one.png'],['One.png','../Two.png'],['One.png','Folder/Two.png'],
++        ['.One.png','Two.png'],['One.png','Two.bmp'],['Café.png','Cafe\u0301.png']])
++    await assert.rejects(h.save(names));
++  await assert.rejects(h.save(undefined,{lengths:[png.length,png.length+1]}));
++  for(const bad of ['../x.png','/workspace/../x.png','/workspace/Art//x.png','/workspace/Art/ .png','/workspace/Art/\u202ex.png'])
++    assert.equal(photoPath(bad,'.png'),null);
++  assert.deepEqual(h.attempts,[]);
++});
++
++test('readInput binds exactly one checked byte snapshot to a version and refuses replacement with the same hash',async()=>{
++  const h = account();
++  const path = 'Art/Source.png';
++  const row = {data:png,sha256:await digest(png),acceptedRevision:randomUUID()+'.1'};
++  h.rows.set(path,row);
++  const read = (inspect=async()=>true) => readInput(h.files,'doc_place',{path:'/workspace/'+path},inspect,h.signal,h.current);
++  const copy = await read();
++  assert.deepEqual(new Uint8Array(copy),png);
++  assert.notEqual(copy,png.buffer);
++  assert.equal(await read(async()=>false),undefined);
++  await assert.rejects(read(async()=>{row.acceptedRevision=randomUUID()+'.1';return true;}));
++  row.sha256='1'.repeat(64);
++  await assert.rejects(read());
++  assert.deepEqual(h.attempts,[]);
++});

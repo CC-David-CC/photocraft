@@ -1,0 +1,28 @@
+diff --git a/src/open-document.mjs b/src/open-document.mjs
+index f7372926cbc7273663dbccdeb889c3622dbc502d..4b0f7279436a66c8a3c55f151a5085390af15016 100644
+--- a/src/open-document.mjs
++++ b/src/open-document.mjs
+@@ -2,12 +2,12 @@
+ // in the browser and expose only matching, safe document labels to the caller.
+ export const descriptor = {
+   id:'open_document',
+-  description:'Find and open a saved WebOS document by its exact filename or /workspace/ path. DOCX, XLSX, PPTX, PDF, SC and DXF open in their editors. If more than one location matches, ask which one and stop. The user can click a location or reply with exactly one displayed location. Never pick a folder for the user or retry through the shell.',
++  description:'Find and open a saved WebOS document by its exact filename or /workspace/ path. DOCX, XLSX, PPTX, PDF, SC, PCRAFT and DXF open in their editors. If more than one location matches, ask which one and stop. The user can click a location or reply with exactly one displayed location. Never pick a folder for the user or retry through the shell.',
+   parameters:{type:'object',properties:{file:{type:'string',minLength:1,maxLength:2059}},
+     required:['file'],additionalProperties:false},
+ };
+ 
+-const extension = {docx:'wordcraft',xlsx:'gridcraft',pptx:'deckcraft',pdf:'pdfcraft',sc:'solidcraft',dxf:'cadcraft'};
++const extension = {docx:'wordcraft',xlsx:'gridcraft',pptx:'deckcraft',pdf:'pdfcraft',sc:'solidcraft',pcraft:'photocraft',dxf:'cadcraft'};
+ const unsafe = /[\\\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+ const unavailable = () => { throw Error('Choose the saved document in Files, then use Apps to connect its editor.'); };
+ const pathOK = path => typeof path==='string' && path.length<=2048 && !unsafe.test(path) &&
+@@ -19,7 +19,7 @@ export function documentQuery(file) {
+   const path=absolute?file.slice(11):file;
+   const name=path.split('/').at(-1),ext=name.split('.').at(-1).toLowerCase();
+   if(!pathOK(path)||(!absolute&&path.includes('/'))||!name.includes('.')||!Object.hasOwn(extension,ext))
+-    throw Error('Specify the exact DOCX, XLSX, PPTX, PDF, SC or DXF filename or /workspace/ path.');
++    throw Error('Specify the exact DOCX, XLSX, PPTX, PDF, SC, PCRAFT or DXF filename or /workspace/ path.');
+   return {name,path:absolute?path:null,app:extension[ext]};
+ }
+ 

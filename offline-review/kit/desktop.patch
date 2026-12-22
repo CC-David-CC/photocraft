@@ -1,0 +1,246 @@
+diff --git a/active-system/app.js b/active-system/app.js
+index 89de72cdb6d90fd1bb10cf214f770d312a80b52b..692374beace6aa4b1fcd0a0a146e989a9763b6c5 100644
+--- a/active-system/app.js
++++ b/active-system/app.js
+@@ -1546,6 +1546,8 @@ class Desktop {
+     // Bind the signed-in companion while the editor loads. Its native adapter
+     // still has to register this owner before the editor can be linked.
+     if(companion)w.ownerSub=beside.ownerSub;
++    if(companion&&app==='photocraft'&&typeof source.photoSettings==='string')
++      w.photocraftNewSettings=source.photoSettings;
+     if(companion&&app==='cadcraft'&&typeof source.metric==='boolean')
+       w.cadcraftNewSettings=JSON.stringify({metric:source.metric});
+     if(companion&&app==='opencadstudio'&&source.metric===true)
+diff --git a/active-system/desktop-apps.js b/active-system/desktop-apps.js
+index d7b39f1f7ced5a736ca9eae8b2672c412ca01c56..88042d8924867f84bb6367140a65e979f44eb3bd 100644
+--- a/active-system/desktop-apps.js
++++ b/active-system/desktop-apps.js
+@@ -1118,7 +1118,7 @@ function installChatSidebar({bar,element,frame,host,ctx,valid,resource,selection
+ // One foreground chat can work live with one particular editor. This is
+ // intentionally local to these mounts and never part of a saved layout.
+ const craftSessions=new WeakMap(),craftOwners=new WeakMap();
+-const craftNames={wordcraft:'WordCraft',gridcraft:'GridCraft',deckcraft:'DeckCraft',pdfcraft:'PdfCraft',solidcraft:'SolidCraft',cadcraft:'CADCraft',opencadstudio:'OpenCADStudio',
++const craftNames={wordcraft:'WordCraft',gridcraft:'GridCraft',deckcraft:'DeckCraft',pdfcraft:'PdfCraft',solidcraft:'SolidCraft',photocraft:'PhotoCraft',cadcraft:'CADCraft',opencadstudio:'OpenCADStudio',
+   notebook:'Python Notebook','terminal-arm64':'Terminal (ARM64)'};
+ const editorReturns=new WeakMap();
+ function editorReturn(host,w,signal){
+@@ -1142,6 +1142,7 @@ function craftActivity(id,args,done=false){
+         (done?'Redid the change':'Redoing the change…');
+     case 'opencadstudio-mcp':return done?'OpenCADStudio finished':'OpenCADStudio is working…';
+     case 'cadcraft-mcp':return done?'CADCraft finished':'CADCraft is working…';
++    case 'photocraft-mcp':return done?'PhotoCraft finished':'PhotoCraft is working…';
+     case 'solidcraft-mcp':return done?'SolidCraft finished':'SolidCraft is working…';
+     case 'pdfcraft-mcp':return done?'PdfCraft finished':'PdfCraft is working…';
+     case 'deckcraft-mcp':return done?'DeckCraft finished':'DeckCraft is working…';
+@@ -1370,6 +1371,7 @@ function installLiveEditing({host,ctx,resource,thread,current,tools,settings,hel
+       }
+       if(w.app==='wordcraft')card.append(help('Text shared with chat may include hidden text or tracked changes.'));
+       if(w.app==='gridcraft'&&file.path)card.append(help('AutoSave can update this workbook, including changes you undo or redo.'));
++      if(w.app==='photocraft')card.append(help('You and qcodex share this canvas and undo history. Image previews can go to the model and saved chat.'));
+       if(w.app==='solidcraft')card.append(help('Share this part and its view. Design changes use a shared undo history.'));
+       if(w.app==='pdfcraft')card.append(help('Share PDF contents and page previews. PdfCraft can edit pages and save a separate copy.'));
+       if(w.app==='notebook')card.append(help('Chat can read, replace and run the selected Python cell and read its text output. Code runs with the notebook’s access to your browser and files.'));
+@@ -1623,6 +1625,7 @@ const craftTools=Object.freeze({
+   gridcraft:['grid-read-cells','grid-set-cell','grid-set-cells','grid-format-cells','grid-select-cells','grid-history'],
+   pdfcraft:[],
+   solidcraft:[],
++  photocraft:[],
+   opencadstudio:[],
+   cadcraft:['cad-inspect','cad-line','cad-circle','cad-rectangle','cad-dimension','cad-fit','cad-history'],
+   notebook:['notebook-read','notebook-write','notebook-run','notebook-output'],
+@@ -1631,9 +1634,9 @@ const craftTools=Object.freeze({
+ const isProgram=id=>id==='notebook'||id==='terminal-arm64';
+ const isCraftApp=id=>Object.hasOwn(craftTools,id);
+ // Only qcodex has command clients for these editors. The chats can still launch them.
+-const chatEditor=id=>id!=='cadcraft'&&id!=='opencadstudio'&&id!=='deckcraft'&&id!=='pdfcraft'&&id!=='solidcraft'&&isCraftApp(id);
++const chatEditor=id=>id!=='cadcraft'&&id!=='opencadstudio'&&id!=='deckcraft'&&id!=='pdfcraft'&&id!=='solidcraft'&&id!=='photocraft'&&isCraftApp(id);
+ const craftHints=Object.freeze({
+-  wordcraft:'Live text editing',gridcraft:'Live cell editing',deckcraft:'Live slide editing',pdfcraft:'Live PDF editing',solidcraft:'Live part editing',cadcraft:'Live drawing',opencadstudio:'Live DXF drawing',
++  wordcraft:'Live text editing',gridcraft:'Live cell editing',deckcraft:'Live slide editing',pdfcraft:'Live PDF editing',solidcraft:'Live part editing',photocraft:'Live image editing',cadcraft:'Live drawing',opencadstudio:'Live DXF drawing',
+   notebook:'Read, edit and run Python', 'terminal-arm64':'Type and read in the browser'
+ });
+ const reviewCraft=c=>isCraftApp(c.appId)&&craftTools[c.appId].includes(c.id);
+@@ -1822,7 +1825,7 @@ function documentConsent(c,args,metadata){
+     const [app,draft]={wordcraft:['WordCraft','Untitled document'],gridcraft:['GridCraft','Unsaved workbook'],
+       deckcraft:['DeckCraft','Untitled presentation'],
+       cadcraft:['CADCraft','Unsaved drawing'],opencadstudio:['OpenCADStudio','Unsaved drawing'],
+-      pdfcraft:['PdfCraft','Unsaved PDF'],solidcraft:['SolidCraft','Unsaved part'],notebook:['Python Notebook','Selected notebook'],
++      pdfcraft:['PdfCraft','Unsaved PDF'],solidcraft:['SolidCraft','Unsaved part'],photocraft:['PhotoCraft','Unsaved image'],notebook:['Python Notebook','Selected notebook'],
+       'terminal-arm64':['Terminal (ARM64)','Browser session']}[c.appId];
+     const rows=[[app+' · Window '+c.windowId,path||draft]];
+     if(dirty)rows.push(['Status','Unsaved changes']);
+@@ -2039,7 +2042,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+   const here=(w,workspace)=>w&&w.workspace===workspace&&
+     w.ownerSub===owner&&desktop.windows.includes(w);
+   const home=workspace=>connected()&&here(source,workspace);
+-  const writerSaves={wordcraft:'save_document',gridcraft:'save_workbook',deckcraft:'save_presentation',pdfcraft:null,solidcraft:'save',cadcraft:'save',opencadstudio:'save'};
++  const writerSaves={wordcraft:'save_document',gridcraft:'save_workbook',deckcraft:'save_presentation',pdfcraft:null,solidcraft:'save',photocraft:'doc_save',cadcraft:'save',opencadstudio:'save'};
+   const writerApp=app=>Object.hasOwn(writerSaves,app);
+   const together=(w,workspace)=>home(workspace)&&here(w,workspace)&&writerApp(w.app)&&
+     typeof craftEditors.get(w)?.openWriter==='function';
+@@ -2062,7 +2065,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+     const editor=craftEditors.get(w);
+     // These editors have no legacy command path. A partially mounted editor
+     // cannot be listed for use, opened as ready or linked by window ID.
+-    if(['deckcraft','pdfcraft','solidcraft','opencadstudio'].includes(w.app)&&(typeof editor?.mcp!=='function'||typeof editor.openWriter!=='function'))return;
++    if(['deckcraft','pdfcraft','solidcraft','photocraft','opencadstudio'].includes(w.app)&&(typeof editor?.mcp!=='function'||typeof editor.openWriter!=='function'))return;
+     const file=editor?.resource();
+     if(!file||file.path!=null&&(typeof file.path!=='string'||!file.path.trim()||unsafeFileLabel.test(file.path)))return;
+     return {w,editor,file};
+@@ -2113,7 +2116,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+       // A closing or still-mounting adapter must not hide other windows.
+       try{target=candidate(w);stamp=target?.editor.stamp();}catch{target=null;}
+       // This editor uses the private writer in place of generic commands.
+-      const privateWriter=['deckcraft','pdfcraft','solidcraft','opencadstudio'].includes(w.app)&&!!target;
++      const privateWriter=['deckcraft','pdfcraft','solidcraft','photocraft','opencadstudio'].includes(w.app)&&!!target;
+       if(human){
+         row.name=craftNames[w.app]||menu.get(w.app)||w.app;
+         row.path=target?.file.path||(typeof displayedWindowTitle==='function'&&displayedWindowTitle(w))||w.title||row.name;
+@@ -2163,7 +2166,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+   function state(){
+     const g=grant?.valid()?grant:null;
+     return {paused:false,notice,busy:!!operation,forecast:!!operation?.forecast,choices:placeChoices,documents:locations?.display,linked:g?{app:g.w.app,window:String(g.w.id),
+-      name:craftNames[g.w.app],path:g.file.path||'Untitled',link:g.link,...(g.writer?(['pdfcraft','solidcraft','cadcraft','opencadstudio'].includes(g.w.app)?{sharedView:true}:{separateCursor:true}):{})}:null};
++      name:craftNames[g.w.app],path:g.file.path||'Untitled',link:g.link,...(g.writer?(['pdfcraft','solidcraft','photocraft','cadcraft','opencadstudio'].includes(g.w.app)?{sharedView:true}:{separateCursor:true}):{})}:null};
+   }
+   function end(message){
+     dismissPlaces();
+@@ -2586,7 +2589,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+       next:'Use webos windows for the connected editor. Read the draft before editing.'};
+   }
+ 
+-  const extension={docx:'wordcraft',xlsx:'gridcraft',pptx:'deckcraft',pdf:'pdfcraft',sc:'solidcraft',dxf:'cadcraft'};
++  const extension={docx:'wordcraft',xlsx:'gridcraft',pptx:'deckcraft',pdf:'pdfcraft',sc:'solidcraft',pcraft:'photocraft',dxf:'cadcraft'};
+   function open(query,cancel,proof,metric){
+     if(!proof&&usingModel&&documents&&query.startsWith('/workspace/'))return openDocument(query,cancel);
+     const workspace=source.workspace;
+@@ -2650,7 +2653,8 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+       if(proof&&(!proof.active()||!unchangedWindow(documentWindow(file,app),proof.view)))documentError();
+       highlight(null);
+       const drawing=(app==='cadcraft'||app==='opencadstudio')&&!path&&typeof metric==='boolean';
+-      const ticket=writerApp(app)?Object.freeze(drawing?{metric}:{}):undefined;
++      const photo=app==='photocraft'&&!path&&metric!==undefined;
++      const ticket=writerApp(app)?Object.freeze(drawing?{metric}:photo?{photoSettings:metric}:{}):undefined;
+       if(ticket)editorCompanions.set(ticket,{app,desktop,source,valid:()=>!signal.aborted&&inPlace()});
+       let w;
+       try{
+@@ -2658,6 +2662,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+           desktop.launch(app,undefined,undefined,source,ticket));
+       }finally{if(ticket)editorCompanions.delete(ticket);}
+       if(!w||w.app!==app||!desktop.windows.includes(w))stale();
++      if(photo&&w.photocraftNewSettings!==metric)stale();
+       if(drawing&&w[app+'NewSettings']!==JSON.stringify({metric}))stale();
+       if(!editable(app))return {app,window:String(w.id),status:'Launched',editor:false};
+       editorReturn(host,w,lifetime);
+@@ -2666,7 +2671,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+       if(!existing&&desktop.active===w.id)desktop.activateWindow(source);
+       highlight(w);
+       // A pending editor launch waits only for its own workspace and window.
+-      const waitForEditor=['cadcraft','solidcraft','opencadstudio'].includes(app)?90000:30000;
++      const waitForEditor=['cadcraft','solidcraft','photocraft','opencadstudio'].includes(app)?90000:30000;
+       let mount;
+       notice='Opening '+label+'…';
+       notify();
+@@ -2816,6 +2821,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+       if(!g.valid()){g.end('The window changed. Live editing stopped.');stale();}
+       notice=shared?(w.app==='opencadstudio'?'You share this drawing. Use Undo in OpenCADStudio for your edits.':
+         w.app==='cadcraft'?'You and qcodex share this drawing. Use Undo in CADCraft for your edits.':
++        w.app==='photocraft'?'You and qcodex share this canvas and undo history.':
+         w.app==='solidcraft'?'You and qcodex share this part, view and undo history.':
+         w.app==='pdfcraft'?'You and qcodex share the page view. Save a copy to keep the original.':
+         w.app==='deckcraft'?'DeckCraft keeps your cursor separate. Check the history mode before using Undo.':
+@@ -2982,6 +2988,15 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+     },active);
+   }
+   const newWordcraft=(cancel,request)=>createBlank('wordcraft','new_document',cancel,request);
++  function newPhotocraft(settings,cancel,request){
++    if(!settings||typeof settings!=='object'||Array.isArray(settings)||
++       Object.keys(settings).some(k=>!['width','height','name','background'].includes(k)))stale();
++    const {width=1920,height=1080,name='Untitled',background='white'}=settings;
++    if(![width,height].every(n=>Number.isInteger(n)&&n>0&&n<=4096)||width*height>4194304||
++       typeof name!=='string'||!name.trim()||name.length>256||/[\\/:\p{Cc}\p{Cs}]/u.test(name)||
++       !['white','transparent','black'].includes(background))stale();
++    return createBlank('photocraft','doc_new',cancel,request,JSON.stringify({width,height,name,background}));
++  }
+   const newSolidcraft=(cancel,request)=>createBlank('solidcraft','new_design',cancel,request);
+   const newDeckcraft=(cancel,request)=>createBlank('deckcraft','new_presentation',cancel,request);
+   const newGridcraft=(cancel,request)=>createBlank('gridcraft','new_workbook',cancel,request);
+@@ -3012,12 +3027,13 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+     };
+     check(()=>{});
+     const linked=await share(result.window,cancel,true,entry,check);
+-    if(!(['solidcraft','cadcraft','opencadstudio'].includes(app)?linked?.sharedView:linked?.separateCursor)||linked.app!==app||linked.window!==result.window)stale();
++    if(!(['solidcraft','photocraft','cadcraft','opencadstudio'].includes(app)?linked?.sharedView:linked?.separateCursor)||linked.app!==app||linked.window!==result.window)stale();
+     return {app,window:linked.window,linked:true,status:result.status};
+   }
+   const wordcraft=(...args)=>writerCommand('wordcraft',...args);
+   const opencadstudio=(...args)=>writerCommand('opencadstudio',...args);
+   const cadcraft=(...args)=>writerCommand('cadcraft',...args);
++  const photocraft=(...args)=>writerCommand('photocraft',...args);
+   const solidcraft=(...args)=>writerCommand('solidcraft',...args);
+   const pdfcraft=(...args)=>writerCommand('pdfcraft',...args);
+   const deckcraft=(...args)=>writerCommand('deckcraft',...args);
+@@ -3032,7 +3048,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+     // Each hosted engine numbers its own documents. Only a desktop window
+     // number is meaningful outside that engine. The linked writer addresses
+     // the exact native document in its authenticated instruction.
+-    if(['deckcraft','solidcraft','cadcraft','opencadstudio'].includes(app)&&(Object.hasOwn(args,'doc')||Object.hasOwn(args,'window')))stale();
++    if(['deckcraft','solidcraft','photocraft','cadcraft','opencadstudio'].includes(app)&&(Object.hasOwn(args,'doc')||Object.hasOwn(args,'window')))stale();
+     if(Object.hasOwn(args,'doc')&&args.doc!==Number(g.w.id))stale();
+     delete args.doc;
+     if(['gridcraft','pdfcraft'].includes(app)&&Object.hasOwn(args,'window'))stale();
+@@ -3075,6 +3091,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+           if(!completed||!result||result.error||mcp&&saved!==(result.status==='saved'))stale();
+           const reply=JSON.stringify(result);
+           const picture=mcp&&(g.w.app==='wordcraft'&&['render_page','screenshot'].includes(params.name)||
++            g.w.app==='photocraft'&&['render_preview','ui_screenshot'].includes(params.name)||
+             g.w.app==='deckcraft'&&['render_slide','screenshot'].includes(params.name)||
+             g.w.app==='pdfcraft'&&['page_render','render_preview','model_render','comment_image_preview','ui_screenshot'].includes(params.name));
+           if(reply.length>(picture?4*1024*1024:65536)) {
+@@ -3089,10 +3106,25 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+       let result;
+       try{
+         result=await invoke(id,args);
++        if(id==='photocraft-mcp'&&args.name==='doc_close'&&result.isError===false&&result.applied!==false){
++          // PhotoCraft only reviews a clean, saved project. The ordinary
++          // window owner still has the final say, including native close,
++          // draft cleanup, pending writes and any intervening human input.
++          current();
++          const target=g.w,path=g.file.path,block=result.content?.[0];
++          if(target.app!=='photocraft'||!path||target.launchContext?.path!==path||
++             result.content?.length!==1||block?.type!=='text'||JSON.parse(block.text)?.readyToClose!==true||
++             target.closePending||!desktop.windows.includes(target))stale();
++          await desktop.requestWindowClose(target);
++          if(desktop.windows.includes(target))stale();
++          if(grant===g)end('Image closed.');
++          return {status:'closed',isError:false,content:[{type:'text',text:JSON.stringify({closed:true,path:'/workspace/'+path})}]};
++        }
+         if(id===g.w.app+'-mcp'&&result.status==='saved'){
+           if(g.valid()){
+             // Each confirmed part or drawing save consumes the writer.
+-            if(g.w.app==='solidcraft')end('Part saved. Reopen it to continue editing.');
++            if(g.w.app==='photocraft')end('Image saved. Reopen it to continue editing.');
++            else if(g.w.app==='solidcraft')end('Part saved. Reopen it to continue editing.');
+             else if(g.w.app==='cadcraft'||g.w.app==='opencadstudio')end('Drawing saved. Reopen it to continue editing.');
+             else g.done(id,args);
+           }
+@@ -3123,6 +3155,10 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+           notice='The drawing changed. Inspect it again before editing.';
+           return {...result,link:g.link,next:notice};
+         }
++        if(g.w.app==='photocraft'){
++          notice='The image changed. Inspect the current canvas before editing.';
++          return {...result,link:g.link,next:notice};
++        }
+         if(g.w.app==='solidcraft'){
+           notice='The part changed. Inspect the current design before editing.';
+           return {...result,link:g.link,next:notice};
+@@ -3394,7 +3430,7 @@ function qcodexDesktop(host,session,{signal,notify,documents}){
+     return {window:String(w.id),app:w.app,...layoutState(w),focused:w.id===desktop.active&&w.workspace===desktop.current};
+   }
+   return Object.freeze({windowCommands,manageWindow,catalog,choices,directory,state,open,share,release,run,tools,history,model,stop,view,
+-    newWordcraft,wordcraft,newGridcraft,gridcraft,newDeckcraft,deckcraft,pdfcraft,newSolidcraft,solidcraft,newCadcraft,cadcraft,newOpencadstudio,opencadstudio,
++    newWordcraft,wordcraft,newGridcraft,gridcraft,newDeckcraft,deckcraft,pdfcraft,newSolidcraft,solidcraft,newPhotocraft,photocraft,newCadcraft,cadcraft,newOpencadstudio,opencadstudio,
+     ...(supportsAudio?{convertAudio}:{}),
+     ...(supportsArtwork&&typeof documents?.flipPhotoCopy==='function'?{flipPhoto:(...args)=>flipArtwork('photocraft',...args)}:{}),
+     ...(supportsArtwork&&typeof documents?.flipVectorCopy==='function'?{flipVector:(...args)=>flipArtwork('vectorcraft',...args)}:{}),
