@@ -937,7 +937,7 @@ impl PhotocraftApp {
     fn finish_file_dialog(&mut self, picked: Picked) -> Result<Value, String> {
         let Some(pending) = self.file_dialog.take() else { return Err(CANCELLED.into()) };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dialog) = pending.recovery {
+        if let PendingPick::Native(NativePick { recovery: Some(dialog), .. }) = pending.pick {
             let ctx = self.ctx().clone();
             self.framework.dialogs.cancel_by_id(&ctx, dialog);
             let _ = self.framework.dialogs.take_by_id::<StandardPrompt>(dialog);
