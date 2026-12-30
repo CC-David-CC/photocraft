@@ -22,7 +22,16 @@
 mod diagnostics;
 
 #[cfg(any(target_arch = "wasm32", test))]
+mod pen_rotation;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod paste_queue;
+
+#[cfg(any(target_arch = "wasm32", test))]
 mod preset_bridge;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod raw_preferences;
 
 #[cfg(target_arch = "wasm32")]
 mod indexed_presets;
@@ -32,6 +41,9 @@ mod account_host;
 
 #[cfg(target_arch = "wasm32")]
 mod web;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_keys;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

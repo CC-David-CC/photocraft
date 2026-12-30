@@ -588,6 +588,7 @@ impl PhotocraftApp {
             session,
             created: draft.created,
             mask: draft.mask,
+            mask_start_mode: None,
         });
         self.ui.tool = match (orientation, draft.mask) {
             (photocraft_doc::text::Orientation::Vertical, true) => crate::state::Tool::VerticalTypeMask,
@@ -636,7 +637,7 @@ impl PhotocraftApp {
         let saved_revision = if clean_selection { live.revision } else { request.revision };
         // Reuse native identity adoption without running local file hooks
         // against a path owned by the account server.
-        self.saved_automation(request.document, saved_revision, &request.path, &pending.warnings, false);
+        self.saved_automation(request.document, saved_revision, &request.path, None, &pending.warnings, false);
         self.push_recent(&request.path);
         discard_ui::saved_document(self, ctx, request.document);
         Ok(())

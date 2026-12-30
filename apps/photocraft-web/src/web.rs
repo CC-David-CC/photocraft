@@ -16,6 +16,9 @@ use wasm_bindgen::JsCast as _;
 
 use crate::account_host::{self, AccountHost, Parent};
 use crate::preset_bridge::{ActionRecovery, SaveWarning};
+use crate::web_keys::{FindBindings, active_find_bindings};
+
+mod type_clipboard;
 
 type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 type PlaceInbox = photocraft_ui_egui::PlaceInbox;
@@ -102,6 +105,8 @@ pub fn start() {
                 (None, bridge, Vec::new())
             }
         };
+        let find_bindings = Rc::new(Cell::new(FindBindings::default()));
+        options = listen_for_search(&canvas, find_bindings.clone(), options);
         let pen_target = canvas.clone();
         let runner = eframe::WebRunner::new();
         // After the runner's own panic handler, so the message is kept and the runner's handler
@@ -140,11 +145,19 @@ pub fn start() {
                     };
                     let prefs_key = account_host::profile_key(PREFS_KEY, profile.as_deref());
                     let mut initial = Some(load_initial_preferences(&prefs_key, &presets, database.is_some() && !session.actions().list.actions().is_empty()));
+                    let clipboard = type_clipboard::Browser::listen();
+                    let pasted = clipboard.pasted.clone();
+                    services.type_clipboard = Some(Box::new(clipboard));
+                    let save_key = prefs_key.clone();
+                    let mut baseline = initial.as_ref().and_then(Option::as_deref).and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+                    let mut raw_base = crate::raw_preferences::take(&mut baseline);
+                    services.save_prefs = Some(Box::new(move |text| save_local_preferences(&save_key, text, &mut raw_base)));
                     services.load_prefs = Some(Box::new(move || initial.take().unwrap_or_else(|| stored_preferences(&prefs_key))));
                     let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), session, services);
                     if host.is_some() {
                         app.set_account_editor_context(&cc.egui_ctx);
                     }
+                    find_bindings.set(active_find_bindings(&app));
                     if !preset_warnings.is_empty() {
                         photocraft_ui_egui::notices::post(
                             &mut app,
@@ -167,6 +180,7 @@ pub fn start() {
                         guard_unload(unsaved.clone());
                     }
                     Ok(Box::new(WebShell {
+                        pasted,
                         app,
                         inbox,
                         place_inbox,
@@ -180,6 +194,7 @@ pub fn start() {
                         ui_language: "",
                         actions_revision,
                         prefs_revision: None,
+                        find_bindings,
                     }))
                 }),
             )
@@ -193,27 +208,81 @@ pub fn start() {
     });
 }
 
+/// Pair the canvas keydown with the logical key eframe resolves synchronously.
+fn listen_for_search(canvas: &web_sys::HtmlCanvasElement, bindings: Rc<Cell<FindBindings>>, options: eframe::WebOptions) -> eframe::WebOptions {
+    use wasm_bindgen::closure::Closure;
+    let keydown = Rc::new(Cell::new(None));
+    let cb = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new({
+        let keydown = keydown.clone();
+        move |event: web_sys::KeyboardEvent| {
+            if !STOPPED.load(Ordering::Relaxed) {
+                keydown.set(Some(event));
+            }
+        }
+    });
+    // Capture runs before eframe's canvas keydown listener, which uses the bubble phase.
+    if canvas.add_event_listener_with_callback_and_bool("keydown", cb.as_ref().unchecked_ref(), true).is_err() {
+        return options;
+    }
+    cb.forget();
+
+    let canvas: web_sys::EventTarget = canvas.clone().into();
+    let stop_propagation = options.should_stop_propagation;
+    let should_stop_propagation = Box::new(move |resolved: &egui::Event| {
+        // current_target is cleared when a dispatch ends, including keydowns eframe ignores.
+        if let Some(event) = keydown.take()
+            && event.target().as_ref() == Some(&canvas)
+            && event.current_target().as_ref() == Some(&canvas)
+        {
+            let modifiers =
+                egui::Modifiers { alt: event.alt_key(), ctrl: event.ctrl_key(), shift: event.shift_key(), mac_cmd: event.meta_key(), command: false };
+            if bindings.get().matches(resolved, &event.key(), &event.code(), modifiers, event.is_composing()) {
+                event.prevent_default();
+            }
+        }
+        stop_propagation(resolved)
+    });
+    eframe::WebOptions { should_stop_propagation, ..options }
+}
+
 /// Pen pressure, tilt, twist and the eraser button from Pointer Events (eframe forwards none of them for pens) into
 /// the app's stylus feed. The sample is kept through `pointerup` so the stroke's last points keep
 /// their pressure; hovering, a mouse, or leaving the canvas clears it.
 fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::stylus::StylusFeed) {
     use photocraft_ui_egui::stylus::PenSample;
     use wasm_bindgen::closure::Closure;
+    let rotation_state = Rc::new(Cell::new(crate::pen_rotation::RotationTracker::default()));
     for kind in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"] {
         let feed = feed.clone();
+        let rotation_state = rotation_state.clone();
         let cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
             let ty = e.type_();
             if ty == "pointerup" && e.pointer_type() == "pen" {
+                let mut tracker = rotation_state.get();
+                tracker.clear();
+                rotation_state.set(tracker);
                 return;
             }
             let pen = e.pointer_type() == "pen" && e.buttons() != 0 && ty != "pointercancel" && ty != "pointerleave";
+            // The spec requires unsupported twist to be zero. Only a valid nonzero report
+            // establishes the current pointer; retain later zero readings until it leaves/ends.
+            let rotation = e.twist() as f32;
+            let mut tracker = rotation_state.get();
+            let rotation_available = if e.pointer_type() == "pen" && ty != "pointercancel" && ty != "pointerleave" {
+                tracker.observe(e.pointer_id(), e.twist())
+            } else {
+                tracker.clear();
+                None
+            };
+            rotation_state.set(tracker);
             // W3C Pointer Events: `buttons` bit 5 (32) is the pen's eraser.
             let eraser = e.buttons() & 32 != 0;
             feed.set(pen.then(|| PenSample {
+                rotation_available,
                 pressure: e.pressure(),
                 tilt_x: e.tilt_x() as f32,
                 tilt_y: e.tilt_y() as f32,
-                rotation: e.twist() as f32,
+                rotation,
                 eraser,
             }));
         });
@@ -410,6 +479,7 @@ async fn fetch_bytes(url: &str, integrity: Option<&str>) -> Result<Vec<u8>, Stri
 
 /// The browser shell. WebOS routes imports to their owning account window.
 struct WebShell {
+    pasted: std::rc::Rc<std::cell::RefCell<crate::paste_queue::PasteQueue>>,
     app: Box<PhotocraftApp>,
     host: Option<AccountHost>,
     /// Dropped files to open as documents.
@@ -426,6 +496,7 @@ struct WebShell {
     presets: crate::preset_bridge::Bridge,
     actions_revision: u64,
     prefs_revision: Option<u64>,
+    find_bindings: Rc<Cell<FindBindings>>,
     /// The interface language whose served script font was last asked for.
     ui_language: &'static str,
 }
@@ -452,10 +523,15 @@ impl WebShell {
             self.actions_revision = session.actions().list.revision();
         }
         let prefs_revision = session.prefs.rev();
-        if self.prefs_revision != Some(prefs_revision) {
+        let find_bindings = if self.prefs_revision != Some(prefs_revision) {
             self.presets.stage_action_keys(crate::preset_bridge::ActionKeys::from_preferences(session.prefs()));
             self.prefs_revision = Some(prefs_revision);
-        }
+            active_find_bindings(&self.app)
+        } else {
+            // A dialog can change command availability without editing preferences.
+            self.find_bindings.get().with_current_availability(&self.app)
+        };
+        self.find_bindings.set(find_bindings);
         if let Some(db) = self.database.clone()
             && let Some(batch) = self.presets.begin()
         {
@@ -543,9 +619,16 @@ impl eframe::App for WebShell {
         if self.host.is_some() {
             self.pending_drops.append(&mut raw_input.dropped_files);
         }
+        self.pasted.borrow_mut().begin_frame(raw_input.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count());
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
+        // The shell opens or places the frame's dropped files itself (`logic`). The framework reads them when the pass
+        // begins, so they leave the input before it does. Files dropped on the tab strip stay: only the strip knows the
+        // slot between two tabs they open in, and as the one target that takes them, it opens them once.
+        if !raw_input.dropped_files.is_empty() && !self.app.dropped_on_tab_strip(ctx) {
+            self.pending_drops.append(&mut raw_input.dropped_files);
+        }
         // The clipboard key mapping (`Event::PasteImage`), legacy pinch, pen-hold and titlebar
         // normalization live in the app hook and must run here too.
         eframe::App::raw_input_hook(&mut self.app, ctx, raw_input);
@@ -581,9 +664,9 @@ impl eframe::App for WebShell {
                 dropped.iter().map(|f| f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into())).collect();
             // Decided now, where the drop landed: on the document's canvas the files are placed
             // as layers (as on the desktop), elsewhere opened.
-            let places = self.app.dropped_on_canvas(ctx, &names);
+            let (places, target) = self.app.dropped_on_canvas(ctx, &names);
             let target_doc = self.app.session.active().map(|st| st.doc.id);
-            let files: Vec<_> = dropped
+            let mut files: Vec<_> = dropped
                 .into_iter()
                 .zip(names)
                 .zip(places)
@@ -605,11 +688,16 @@ impl eframe::App for WebShell {
                     }
                 })
                 .collect();
+            // Files to open go in name order (`page_2` before `page_10`), as on the desktop, not
+            // the order the browser lists them in (#12806); placed ones stay in drop order.
+            if files.iter().all(|(_, _, place, _)| !place) {
+                files.sort_by(|a, b| photocraft_ui_egui::file_open::natural_cmp(&a.1, &b.1));
+            }
             let (inbox, place_inbox) = (self.inbox.clone(), self.place_inbox.clone());
             let drop_reads = self.drop_reads.clone();
             drop_reads.set(drop_reads.get() + 1);
             let ctx = ctx.clone();
-            // One after another, so they open or place in the order they were dropped.
+            // One after another, so they open or place in this order.
             wasm_bindgen_futures::spawn_local(async move {
                 for (f, name, place, target_doc) in files {
                     match f.bytes_async().await {
@@ -617,11 +705,11 @@ impl eframe::App for WebShell {
                             if place {
                                 if let Some(doc) = target_doc {
                                     let mut queued = place_inbox.lock().unwrap_or_else(PoisonError::into_inner);
-                                    let held = queued.iter().fold(0usize, |sum, (_, _, b)| sum.saturating_add(b.len()));
+                                    let held = queued.iter().fold(0usize, |sum, (_, _, b, _)| sum.saturating_add(b.len()));
                                     // Reads that finish before the next frame drains the inbox are
                                     // bounded like the app's own drop queue.
                                     if photocraft_ui_egui::file_open::place_inbox_takes(queued.len(), held, bytes.len()) {
-                                        queued.push((doc, name, bytes));
+                                        queued.push((doc, name, bytes, target));
                                     } else {
                                         log::warn!("dropped file {name} wasn't placed: too many dropped files are waiting");
                                     }
@@ -713,7 +801,7 @@ impl eframe::App for WebShell {
 }
 
 fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn, profile: Option<&str>) -> Services {
-    let save_key = account_host::profile_key(PREFS_KEY, profile);
+
     Services {
         import: Some(Box::new(|name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions| {
             photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
@@ -763,7 +851,6 @@ fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egu
         inbox: Some(inbox),
         place_inbox: Some(place_inbox),
         cursor_pos: Some(cursor_pos),
-        save_prefs: Some(Box::new(move |text| save_local_preferences(&save_key, text))),
         load_gpu_memo: None,
         save_gpu_memo: None,
         shader_compiler: None,
@@ -771,14 +858,29 @@ fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egu
     }
 }
 
+const RAW_OPENING_KEY: &str = "photocraft.rawOpening.v1";
 const PREFS_KEY: &str = "photocraft.preferences";
 
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
+fn raw_opening_key(key: &str) -> String {
+    if key == PREFS_KEY { RAW_OPENING_KEY.to_owned() } else { format!("{key}.rawOpening.v1") }
+}
+
 fn stored_preferences(key: &str) -> Option<String> {
-    local_storage()?.get_item(key).ok().flatten()
+    let storage = local_storage()?;
+    let ordinary = storage.get_item(key).ok().flatten();
+    let Some(raw) = storage.get_item(&raw_opening_key(key)).ok().flatten() else { return ordinary };
+    let mut prefs = ordinary.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_else(|| serde_json::json!({}));
+    match serde_json::from_str(&raw).map_err(|e| e.to_string()).and_then(|value| crate::raw_preferences::restore(&mut prefs, &value)) {
+        Ok(()) => Some(prefs.to_string()),
+        Err(error) => {
+            log::warn!("Could not load RAW opening preferences: {error}");
+            ordinary
+        }
+    }
 }
 
 fn load_initial_preferences(key: &str, presets: &crate::preset_bridge::Bridge, legacy_definitions_loaded: bool) -> Option<String> {
@@ -806,7 +908,7 @@ fn load_initial_preferences(key: &str, presets: &crate::preset_bridge::Bridge, l
     }
 }
 
-fn save_local_preferences(key: &str, text: &str) -> Result<(), String> {
+fn save_local_preferences(key: &str, text: &str, raw_base: &mut serde_json::Value) -> Result<(), String> {
     let storage = local_storage().ok_or("no localStorage")?;
     let stored = storage.get_item(key).map_err(|e| format!("{e:?}"))?;
     let legacy = stored.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or(serde_json::Value::Null);
@@ -814,7 +916,23 @@ fn save_local_preferences(key: &str, text: &str) -> Result<(), String> {
     // A crash before the first v2 write still needs the original legacy keys. New Action
     // bindings, including removals, belong to the same IndexedDB record as their definitions.
     crate::preset_bridge::replace_action_keys(&mut ordinary, &legacy)?;
-    storage.set_item(key, &ordinary.to_string()).map_err(|e| format!("{e:?}"))
+    let raw = crate::raw_preferences::take(&mut ordinary);
+    // The separate RAW record never keeps the ordinary record from being saved: a refused or
+    // failed RAW write is reported after the ordinary write. A stored value that does not
+    // parse is treated as missing, as loading does, so this save replaces it.
+    let raw_saved = storage.get_item(&raw_opening_key(key)).map_err(|e| format!("{e:?}")).and_then(|stored_raw| {
+        let latest = stored_raw.as_deref().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+        if crate::raw_preferences::should_write(raw_base, &raw, latest.as_ref())? {
+            storage.set_item(&raw_opening_key(key), &raw.to_string()).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(())
+    });
+    // A committed RAW value is the new baseline even when the ordinary write below fails.
+    if raw_saved.is_ok() {
+        *raw_base = raw;
+    }
+    storage.set_item(key, &ordinary.to_string()).map_err(|e| format!("{e:?}"))?;
+    raw_saved
 }
 
 /// Trigger a browser download of `bytes` named after the last component of `path`.

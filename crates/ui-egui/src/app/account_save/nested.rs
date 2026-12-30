@@ -96,7 +96,7 @@ pub(super) fn encode(session: &Session, root: DocId, encode_tab: impl Fn(&DocSta
     let mut out = MAGIC.to_vec();
     append(&mut out, &index)?;
     for state in session.documents() {
-        super::super::files::ensure_memory_to_save(&state.doc, "PhotoCraft recovery.pcraft")?;
+        super::super::files::ensure_memory_to_save(&state.doc, "PhotoCraft recovery.pcraft", &Default::default())?;
         let part = encode_tab(state)?;
         append(&mut out, &part)?;
     }
@@ -140,7 +140,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         {
             return Err(INVALID.into());
         }
-        links.push(SmartLink { child: binding.child, parent: binding.parent, layer: binding.layer, contents_id: binding.contents });
+        links.push(SmartLink { opened_size: tabs[positions[&binding.child]].0.size, child: binding.child, parent: binding.parent, layer: binding.layer, contents_id: binding.contents });
     }
     for &id in positions.keys() {
         let mut id = id;
